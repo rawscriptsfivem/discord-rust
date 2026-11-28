@@ -1,0 +1,95 @@
+<p align="center">
+  <img src="assets/app.png" width="128" alt="Discord Rust icon">
+</p>
+
+<h1 align="center">Discord Rust</h1>
+
+<p align="center">
+  A tiny native Discord client for Windows, written in Rust.<br>
+  ~1.5 MB executable · system WebView2 · no Electron
+</p>
+
+---
+
+Discord Rust wraps the official Discord web app in a native Rust window ([tao](https://github.com/tauri-apps/tao) + [wry](https://github.com/tauri-apps/wry)) and adds the desktop features the browser version is missing.
+
+## Features
+
+- **Lightweight** – a ~1.5 MB executable that uses the WebView2 runtime already shipped with Windows instead of bundling Chromium.
+- **System tray** – closing the window minimizes to the tray; left-click to restore, right-click for the menu.
+- **Global push-to-talk** – works while a game or any other app is focused. Supports any keyboard key, mouse 4/5 and middle click. Respects Discord's own mute.
+- **Custom screen share picker** – choose full screen or a single window, optimize for motion (games, video) or detail (text, code), and toggle system audio. Includes a live bar with a timer and a stop button.
+- **Game detection** – running games are matched against Discord's public list of detectable applications and shown as "Playing …".
+- **Rich Presence server** – listens on `\\.\pipe\discord-ipc-N`, so games using the Discord SDK / RPC can set their status just like with the official client.
+- **No background throttling** – voice and streams keep running smoothly while minimized or hidden.
+- **Unread indicator** – unread count in the tray tooltip and a taskbar flash on new messages.
+- **Single instance** – launching it again focuses the existing window.
+- **Separate profile** – login data lives in `%LOCALAPPDATA%\DiscordRust`, so it doesn't interfere with the official client.
+
+## Requirements
+
+- Windows 10 or 11 (x64)
+- [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) (preinstalled on most systems)
+- To build: [Rust](https://rustup.rs) (stable, MSVC toolchain) and the Visual Studio C++ Build Tools
+
+## Build & install
+
+```powershell
+git clone https://github.com/<your-name>/discord-rust.git
+cd discord-rust
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+`install.ps1` builds a release binary, copies it to `dist\` and creates shortcuts on the desktop and in the Start menu. To pin it to the taskbar, right-click the running app's taskbar icon and choose **Pin to taskbar**.
+
+Build only:
+
+```powershell
+cargo build --release
+```
+
+## Usage
+
+| Tray menu entry | What it does |
+| --- | --- |
+| Push-to-Talk (global) | Turns global push-to-talk on or off |
+| PTT key | Press any key or mouse button to set it (Esc cancels) |
+| Game detection & Rich Presence | Turns game detection and the RPC server bridge on or off |
+| Reload | Reloads the Discord web app |
+| Quit | Exits the app |
+
+**Push-to-talk setup:** in Discord, go to *Settings → Voice & Video* and set the input mode to **Voice Activity**. Discord Rust mutes your microphone at the source until the PTT key is held, so lower the sensitivity there if the first word gets cut off.
+
+Settings are stored in `%LOCALAPPDATA%\DiscordRust\settings.txt`.
+
+## Project structure
+
+```
+src/
+  main.rs         window, WebView, tray, event loop
+  ptt.rs          low-level keyboard/mouse hooks, settings
+  rpc.rs          discord-ipc named pipe server
+  games.rs        process scanner for game detection
+assets/
+  inject.js       microphone control, PTT indicator, unread counter
+  screenshare.js  screen share picker and live bar
+  presence.js     bridge for game activity / Rich Presence
+  make-icon.ps1   generates app.ico / app.png
+app.rc            Windows resources (icon, version info)
+install.ps1       build + shortcuts
+```
+
+## Limitations
+
+These features of the official desktop app depend on closed-source native modules and are not available here:
+
+- Discord's native voice engine and Krisp noise suppression (standard WebRTC audio is used instead)
+- In-game overlay
+- Clips
+- Hardware-accelerated game capture for streaming
+
+## Disclaimer
+
+This is an unofficial third-party project. It is not affiliated with, endorsed by or associated with Discord Inc. "Discord" is a trademark of Discord Inc. No Discord source code or binaries are included; the app loads the public web client from `discord.com`.
+
+Game detection and Rich Presence interact with Discord's internal web client code. Client modifications are against Discord's Terms of Service. Use at your own risk; you can turn this feature off in the tray menu.

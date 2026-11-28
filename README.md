@@ -18,7 +18,7 @@ Discord Rust wraps the official Discord web app in a native Rust window ([tao](h
 - **Lightweight** – a ~1.5 MB executable that uses the WebView2 runtime already shipped with Windows instead of bundling Chromium.
 - **System tray** – closing the window minimizes to the tray; left-click to restore, right-click for the menu.
 - **Global push-to-talk** – works while a game or any other app is focused. Supports any keyboard key, mouse 4/5 and middle click. Respects Discord's own mute.
-- **Custom screen share picker** – choose full screen or a single window, optimize for motion (games, video) or detail (text, code), and toggle system audio. Includes a live bar with a timer and a stop button.
+- **Custom screen share picker** – choose full screen or a single window, optimize for motion (games, video) or detail (text, code), and toggle system audio.
 - **Game detection** – running games are matched against Discord's public list of detectable applications and shown as "Playing …".
 - **Rich Presence server** – listens on `\\.\pipe\discord-ipc-N`, so games using the Discord SDK / RPC can set their status just like with the official client.
 - **No background throttling** – voice and streams keep running smoothly while minimized or hidden.
@@ -72,7 +72,7 @@ src/
   games.rs        process scanner for game detection
 assets/
   inject.js       microphone control, PTT indicator, unread counter
-  screenshare.js  screen share picker and live bar
+  screenshare.js  screen share picker
   presence.js     bridge for game activity / Rich Presence
   make-icon.ps1   generates app.ico / app.png
 app.rc            Windows resources (icon, version info)

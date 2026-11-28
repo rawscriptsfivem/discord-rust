@@ -78,17 +78,8 @@
   .dcr-b.p{color:#fff;background:linear-gradient(180deg,#ff4545,#d1112b);box-shadow:0 4px 16px rgba(220,20,40,.4)}
   .dcr-b.p:hover{filter:brightness(1.08)}
   .dcr-b:focus-visible{outline:2px solid #ff8a8a;outline-offset:2px}
-  .dcr-live{position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:2147483645;display:flex;align-items:center;gap:10px;
-    padding:6px 6px 6px 12px;border-radius:999px;font:600 12.5px/1 "gg sans","Segoe UI",sans-serif;color:#f2f2f4;
-    background:rgba(22,23,26,.92);border:1px solid rgba(255,80,80,.35);box-shadow:0 6px 24px rgba(0,0,0,.4);animation:dcrs .2s ease-out}
-  .dcr-live i{width:8px;height:8px;border-radius:50%;background:#ff3b3b;box-shadow:0 0 10px #ff3b3b;animation:dcrp 1.4s infinite}
-  .dcr-live .n{max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#c9cbd0;font-weight:500}
-  .dcr-live .tm{font-variant-numeric:tabular-nums;color:#9a9da5}
-  .dcr-live button{all:unset;cursor:pointer;padding:6px 12px;border-radius:999px;background:#e8283c;color:#fff;font-weight:650}
-  .dcr-live button:hover{filter:brightness(1.1)}
-  @keyframes dcrf{from{opacity:0}}@keyframes dcrs{from{opacity:0;transform:translate(var(--x,0),6px) scale(.98)}}
-  @keyframes dcrp{50%{opacity:.35}}
-  @media (prefers-reduced-motion:reduce){.dcr-ov,.dcr-card,.dcr-live,.dcr-live i{animation:none}}`;
+  @keyframes dcrf{from{opacity:0}}@keyframes dcrs{from{opacity:0;transform:translateY(6px) scale(.98)}}
+  @media (prefers-reduced-motion:reduce){.dcr-ov,.dcr-card{animation:none}}`;
 
   let cssDone = false;
   const ensureCss = () => {
@@ -180,40 +171,6 @@
       ov.querySelector("[data-act=ok]").focus();
     });
 
-  let liveBar = null;
-  const showLive = (stream, vt, choice) => {
-    ensureCss();
-    if (liveBar) liveBar.remove();
-    const bar = document.createElement("div");
-    bar.className = "dcr-live";
-    bar.style.setProperty("--x", "-50%");
-    const what = choice.surface === "window" ? "Fenster" : "Bildschirm";
-    const name = (vt.label || "").replace(/^(screen|window):\S*\s*/i, "");
-    bar.innerHTML = `<i></i><span>Live · ${what}</span>${name ? '<span class="n"></span>' : ""}<span class="tm">0:00</span><button>Beenden</button>`;
-    if (name) bar.querySelector(".n").textContent = name;
-    const t0 = Date.now();
-    const tm = bar.querySelector(".tm");
-    const iv = setInterval(() => {
-      const s = Math.floor((Date.now() - t0) / 1000);
-      tm.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
-    }, 1000);
-    const end = () => {
-      clearInterval(iv);
-      bar.remove();
-      if (liveBar === bar) liveBar = null;
-    };
-    bar.querySelector("button").onclick = () => {
-      stream.getTracks().forEach((t) => {
-        t.stop();
-        t.dispatchEvent(new Event("ended"));
-      });
-      end();
-    };
-    vt.addEventListener("ended", end);
-    document.body.appendChild(bar);
-    liveBar = bar;
-  };
-
   md.getDisplayMedia = async (c = {}) => {
     const choice = await openPicker();
     if (!choice)
@@ -249,7 +206,6 @@
       try {
         vt.contentHint = choice.hint;
       } catch {}
-      showLive(stream, vt, choice);
     }
     return stream;
   };

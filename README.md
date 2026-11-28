@@ -18,6 +18,9 @@ Discord Rust wraps the official Discord web app in a native Rust window ([tao](h
 - **Lightweight** – a ~1.5 MB executable that uses the WebView2 runtime already shipped with Windows instead of bundling Chromium.
 - **System tray** – closing the window minimizes to the tray; left-click to restore, right-click for the menu.
 - **Global push-to-talk** – works while a game or any other app is focused. Supports any keyboard key, mouse 4/5 and middle click. Respects Discord's own mute.
+- **Rust voice engine** – your mic is captured with WASAPI and cleaned up before Discord gets it: RNNoise noise suppression, a noise gate, auto gain and push-to-talk applied right at the source. Can be turned off in the tray.
+- **Stream audio** – when you share your screen, system sound is captured with process loopback and sent along. Sound from Discord Rust itself is left out, so viewers don't hear the call twice.
+- **Account protection** – see [Security](#security) below.
 - **Native screen share** – screens and windows are captured in Rust (DXGI Desktop Duplication / Windows Graphics Capture) and streamed at a steady 30 or 60 FPS. Built-in source picker, no extra Windows dialog and no "sharing your screen" bar. For system audio, the picker offers the standard Windows dialog as a fallback.
 - **Game detection** – running games are matched against Discord's public list of detectable applications and shown as "Playing …".
 - **Rich Presence server** – listens on `\\.\pipe\discord-ipc-N`, so games using the Discord SDK / RPC can set their status just like with the official client.
@@ -62,6 +65,34 @@ cargo build --release
 
 Settings are stored in `%LOCALAPPDATA%\DiscordRust\settings.txt`.
 
+## Security
+
+- Only pages on `discord.com` can talk to the native side. Embeds and iframes get ignored.
+- DevTools and browser shortcuts (F12, Ctrl+Shift+I) are off in release builds, so "paste this into the console" scams don't work.
+- Pasting or sending something that looks like a Discord token gets blocked with a warning.
+- Password and form autofill are off, SmartScreen is on.
+- Discord's own telemetry and error reporting (science, metrics, Sentry) are blocked.
+- The Rich Presence pipe never hands out your account info or tokens to games.
+- Login data stays in `%LOCALAPPDATA%\DiscordRust`, which Windows only lets your own user read.
+
+What it **can't** do: malware running as your Windows user can read anything you can, including browser and app logins. Use 2FA and don't run random programs.
+
+## Dev commands
+
+Run these from a terminal to check single parts without starting the full app:
+
+```powershell
+.\dist\discord-rust.exe --dev-help
+```
+
+| Command | What it checks |
+| --- | --- |
+| `--dev-sources` | screens and windows the picker would show |
+| `--dev-mic` | records the mic through the voice engine for 4s and prints the level |
+| `--dev-sysaudio` | records system sound for 4s (without this app) and prints the level |
+| `--dev-screen` | captures the main screen for 3s and prints the FPS |
+| `--dev-rpc` | opens the Rich Presence pipe for 20s and prints what games send |
+
 ## Project structure
 
 ```
@@ -71,9 +102,14 @@ src/
   rpc.rs          discord-ipc named pipe server
   games.rs        process scanner for game detection
   capture.rs      native screen/window capture into a shared buffer
+  audio.rs        mic + system audio capture, rnnoise, gate, agc
+  security.rs     webview lockdown, ipc origin check
+  devtest.rs      the --dev-* commands
   share.rs        hides the "sharing your screen" bar
 assets/
-  inject.js       microphone control, PTT indicator, unread counter
+  inject.js       PTT indicator, unread counter
+  voice.js        hands the native mic / system audio to discord as tracks
+  privacy.js      telemetry block, token paste guard
   screenshare.js  source picker, turns captured frames into a video track
   presence.js     bridge for game activity / Rich Presence
   make-icon.ps1   generates app.ico / app.png
@@ -85,10 +121,10 @@ install.ps1       build + shortcuts
 
 These features of the official desktop app depend on closed-source native modules and are not available here:
 
-- Discord's native voice engine and Krisp noise suppression (standard WebRTC audio is used instead)
+- Discord's own voice engine and Krisp (the Rust voice engine uses RNNoise instead)
+- Echo cancellation in the Rust voice engine, so use headphones or switch the engine off in the tray if you use speakers
 - In-game overlay
 - Clips
-- System audio with the native capture (use the Windows dialog option in the picker instead)
 - Hardware-accelerated game capture for streaming
 
 ## Disclaimer

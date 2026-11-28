@@ -29,7 +29,7 @@ pub enum RpcEvent {
 
 type Sink = Arc<dyn Fn(RpcEvent) + Send + Sync>;
 
-static NEXT_SOCKET: AtomicU32 = AtomicU32::new(1);
+static SOCK_ID: AtomicU32 = AtomicU32::new(1);
 static PIPE_NAME: OnceLock<String> = OnceLock::new();
 
 #[allow(dead_code)]
@@ -41,7 +41,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn create_instance(name: &[u16], first: bool) -> HANDLE {
+fn new_pipe(name: &[u16], first: bool) -> HANDLE {
     let mut mode = PIPE_ACCESS_DUPLEX;
     if first {
         mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
@@ -67,7 +67,7 @@ pub fn start(sink: impl Fn(RpcEvent) + Send + Sync + 'static) {
         for i in 0..10 {
             let name = format!(r"\\.\pipe\discord-ipc-{i}");
             let w = wide(&name);
-            let h = create_instance(&w, true);
+            let h = new_pipe(&w, true);
             if h != INVALID_HANDLE_VALUE {
                 found = Some((name, w, h));
                 break;
@@ -84,14 +84,14 @@ pub fn start(sink: impl Fn(RpcEvent) + Send + Sync + 'static) {
             if ok {
                 let conn = h as usize;
                 let sink = sink.clone();
-                thread::spawn(move || serve(conn as HANDLE, sink));
+                thread::spawn(move || handle_client(conn as HANDLE, sink));
             } else {
                 unsafe { CloseHandle(h) };
             }
-            h = create_instance(&w, false);
+            h = new_pipe(&w, false);
             if h == INVALID_HANDLE_VALUE {
                 thread::sleep(std::time::Duration::from_secs(1));
-                h = create_instance(&w, false);
+                h = new_pipe(&w, false);
                 if h == INVALID_HANDLE_VALUE {
                     return;
                 }
@@ -164,8 +164,8 @@ fn write_frame(h: HANDLE, op: u32, v: &Value) -> bool {
     true
 }
 
-fn serve(h: HANDLE, sink: Sink) {
-    let socket = NEXT_SOCKET.fetch_add(1, Ordering::SeqCst);
+fn handle_client(h: HANDLE, sink: Sink) {
+    let socket = SOCK_ID.fetch_add(1, Ordering::SeqCst);
     let mut client_id = String::new();
 
     while let Some((op, msg)) = read_frame(h) {
@@ -184,6 +184,7 @@ fn serve(h: HANDLE, sink: Sink) {
                             "environment": "production"
                         },
                         "user": {
+                            // never hand out the real user, games dont need it
                             "id": "0",
                             "username": "discord-rust",
                             "discriminator": "0",

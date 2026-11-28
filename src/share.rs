@@ -14,13 +14,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 pub fn start_indicator_hider() {
     thread::spawn(|| {
         loop {
-            hide_indicators();
+            hide_share_bar();
             thread::sleep(Duration::from_millis(400));
         }
     });
 }
 
-fn webview_pids() -> HashSet<u32> {
+fn our_webview_pids() -> HashSet<u32> {
     let me = std::process::id();
     let mut all: Vec<(u32, u32, String)> = Vec::new();
     unsafe {
@@ -61,18 +61,18 @@ fn webview_pids() -> HashSet<u32> {
         .collect()
 }
 
-fn hide_indicators() {
-    let pids = webview_pids();
+fn hide_share_bar() {
+    let pids = our_webview_pids();
     if pids.is_empty() {
         return;
     }
     let ptr = &pids as *const HashSet<u32> as LPARAM;
     unsafe {
-        EnumWindows(Some(enum_cb), ptr);
+        EnumWindows(Some(enum_proc), ptr);
     }
 }
 
-unsafe extern "system" fn enum_cb(h: HWND, lp: LPARAM) -> i32 {
+unsafe extern "system" fn enum_proc(h: HWND, lp: LPARAM) -> i32 {
     unsafe {
         let pids = &*(lp as *const HashSet<u32>);
         if IsWindowVisible(h) == 0 {
@@ -91,6 +91,7 @@ unsafe extern "system" fn enum_cb(h: HWND, lp: LPARAM) -> i32 {
         let mut t = [0u16; 256];
         let n = GetWindowTextW(h, t.as_mut_ptr(), t.len() as i32);
         let title = String::from_utf16_lossy(&t[..n as usize]).to_lowercase();
+        // todo other languages? only tested de + en
         if title.contains(" teilt ") || title.contains(" is sharing ") {
             ShowWindow(h, SW_HIDE);
         }

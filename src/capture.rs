@@ -26,7 +26,7 @@ pub enum CapEvent {
     Ended,
 }
 
-pub struct Target {
+pub struct OutBuf {
     pub ptr: usize,
     pub w: u32,
     pub h: u32,
@@ -36,9 +36,9 @@ pub struct Target {
 
 type Sink = Arc<dyn Fn(CapEvent) + Send + Sync>;
 
-pub struct Shared {
-    target: Mutex<Option<Target>>,
-    need_sent: AtomicBool,
+pub struct CapState {
+    target: Mutex<Option<OutBuf>>,
+    asked_for_buf: AtomicBool,
     stop: AtomicBool,
     sink: Sink,
     interval: Duration,
@@ -47,8 +47,8 @@ pub struct Shared {
     last_slot: Mutex<Option<(u32, u32)>>,
 }
 
-impl Shared {
-    fn repeat(&self) -> bool {
+impl CapState {
+    fn resend_last(&self) -> bool {
         let Some((generation, slot)) = *self.last_slot.lock().unwrap() else {
             return false;
         };
@@ -65,7 +65,8 @@ impl Shared {
         true
     }
 
-    fn deliver(&self, data: &[u8], w: u32, h: u32, force: bool) {
+    fn push_frame(&self, data: &[u8], w: u32, h: u32, force: bool) {
+        // fix: 144hz screen gave like 48fps with the old check, pace with a due time instead
         if !force {
             let now = Instant::now();
             let mut due = self.last_sent.lock().unwrap();
@@ -108,7 +109,7 @@ impl Shared {
                 });
             }
             _ => {
-                if !self.need_sent.swap(true, Ordering::SeqCst) {
+                if !self.asked_for_buf.swap(true, Ordering::SeqCst) {
                     (self.sink)(CapEvent::NeedBuffer { w, h });
                 }
             }
@@ -117,21 +118,21 @@ impl Shared {
 }
 
 pub struct Session {
-    pub shared: Arc<Shared>,
-    window: Option<CaptureControl<WindowHandler, Box<dyn std::error::Error + Send + Sync>>>,
+    pub shared: Arc<CapState>,
+    window: Option<CaptureControl<WinCap, Box<dyn std::error::Error + Send + Sync>>>,
     monitor: Option<thread::JoinHandle<()>>,
 }
 
 impl Session {
     pub fn set_target(&self, ptr: usize, w: u32, h: u32, generation: u32) {
-        *self.shared.target.lock().unwrap() = Some(Target {
+        *self.shared.target.lock().unwrap() = Some(OutBuf {
             ptr,
             w,
             h,
             generation,
             next: 0,
         });
-        self.shared.need_sent.store(false, Ordering::SeqCst);
+        self.shared.asked_for_buf.store(false, Ordering::SeqCst);
     }
 
     pub fn stop(mut self) {
@@ -203,9 +204,9 @@ pub fn start(
     fps: u32,
     sink: impl Fn(CapEvent) + Send + Sync + 'static,
 ) -> Option<Session> {
-    let shared = Arc::new(Shared {
+    let shared = Arc::new(CapState {
         target: Mutex::new(None),
-        need_sent: AtomicBool::new(false),
+        asked_for_buf: AtomicBool::new(false),
         stop: AtomicBool::new(false),
         sink: Arc::new(sink),
         interval: Duration::from_micros(1_000_000 / fps.clamp(15, 60) as u64),
@@ -216,7 +217,7 @@ pub fn start(
     match kind {
         "monitor" => {
             let s = shared.clone();
-            let handle = thread::spawn(move || run_monitor(id, s));
+            let handle = thread::spawn(move || monitor_loop(id, s));
             Some(Session {
                 shared,
                 window: None,
@@ -237,12 +238,9 @@ pub fn start(
                     shared.clone(),
                 )
             };
-            let control =
-                WindowHandler::start_free_threaded(make(DrawBorderSettings::WithoutBorder))
-                    .or_else(|_| {
-                        WindowHandler::start_free_threaded(make(DrawBorderSettings::Default))
-                    })
-                    .ok()?;
+            let control = WinCap::start_free_threaded(make(DrawBorderSettings::WithoutBorder))
+                .or_else(|_| WinCap::start_free_threaded(make(DrawBorderSettings::Default)))
+                .ok()?;
             Some(Session {
                 shared,
                 window: Some(control),
@@ -253,7 +251,7 @@ pub fn start(
     }
 }
 
-fn run_monitor(id: usize, s: Arc<Shared>) {
+fn monitor_loop(id: usize, s: Arc<CapState>) {
     let monitor = Monitor::from_raw_hmonitor(id as *mut std::ffi::c_void);
     let Ok(mut dup) = DxgiDuplicationApi::new_options(monitor, &[DxgiDuplicationFormat::Bgra8])
     else {
@@ -269,12 +267,13 @@ fn run_monitor(id: usize, s: Arc<Shared>) {
                 let (w, h) = (frame.width(), frame.height());
                 if let Ok(fb) = frame.buffer() {
                     let data = fb.as_nopadding_buffer(&mut buf);
-                    s.deliver(data, w, h, false);
+                    s.push_frame(data, w, h, false);
                     last_frame = Instant::now();
                 }
             }
+            // nothing changed on screen, resend old frame so the stream doesnt freeze for viewers
             Err(DupError::Timeout) => {
-                if last_frame.elapsed() >= Duration::from_millis(250) && s.repeat() {
+                if last_frame.elapsed() >= Duration::from_millis(250) && s.resend_last() {
                     last_frame = Instant::now();
                 }
             }
@@ -301,13 +300,13 @@ fn run_monitor(id: usize, s: Arc<Shared>) {
     }
 }
 
-pub struct WindowHandler {
-    shared: Arc<Shared>,
+pub struct WinCap {
+    shared: Arc<CapState>,
     buf: Vec<u8>,
 }
 
-impl GraphicsCaptureApiHandler for WindowHandler {
-    type Flags = Arc<Shared>;
+impl GraphicsCaptureApiHandler for WinCap {
+    type Flags = Arc<CapState>;
     type Error = Box<dyn std::error::Error + Send + Sync>;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
@@ -329,7 +328,7 @@ impl GraphicsCaptureApiHandler for WindowHandler {
         let (w, h) = (frame.width(), frame.height());
         let fb = frame.buffer()?;
         let data = fb.as_nopadding_buffer(&mut self.buf);
-        self.shared.deliver(data, w, h, false);
+        self.shared.push_frame(data, w, h, false);
         Ok(())
     }
 

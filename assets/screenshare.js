@@ -38,6 +38,7 @@
   if (canNative) {
     chrome.webview.addEventListener("sharedbufferreceived", (e) => {
       const d = e.additionalData || {};
+      if (d.type === "audio") return;
       bufs.clear();
       bufs.set(d.generation, { buf: e.getBuffer(), ...d });
     });
@@ -80,6 +81,7 @@
     const a = active;
     if (!a) return;
     active = null;
+    if (D.stopSystemAudio) D.stopSystemAudio();
     if (!fromNative) post("share:stop");
     try {
       a.writer.close();
@@ -144,6 +146,10 @@
   .dcr-lbl{font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#8d9099}
   .dcr-seg{display:grid;grid-template-columns:1fr 1fr;gap:4px;background:#1a1b1e;border-radius:10px;padding:3px;min-width:170px}
   .dcr-seg button{padding:7px 12px}
+  .dcr-sw{all:unset;cursor:pointer;width:40px;height:24px;border-radius:999px;background:#4a4c54;position:relative;transition:background .15s}
+  .dcr-sw::after{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;transition:transform .15s}
+  .dcr-sw[aria-checked=true]{background:#e8283c}.dcr-sw[aria-checked=true]::after{transform:translateX(16px)}
+  .dcr-sw:focus-visible{outline:2px solid #ff5a5a;outline-offset:2px}
   .dcr-f{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:18px}
   .dcr-link{all:unset;cursor:pointer;font-size:12px;color:#8d9099;text-decoration:underline;text-underline-offset:3px}
   .dcr-link:hover{color:#c9cbd0}
@@ -194,7 +200,12 @@
     new Promise((resolve) => {
       ensureCss();
       const saved = store.get();
-      const st = { tab: "monitor", sel: null, fps: saved.fps || 60 };
+      const st = {
+        tab: "monitor",
+        sel: null,
+        fps: saved.fps || 60,
+        audio: saved.audio !== false,
+      };
       const prim = list.monitors.find((m) => m.primary) || list.monitors[0];
       if (prim) st.sel = { kind: "monitor", id: prim.id };
       const ov = document.createElement("div");
@@ -209,6 +220,8 @@
           <div class="dcr-list"></div>
           <div class="dcr-row"><span class="dcr-lbl">Bildrate</span>
             <div class="dcr-seg"><button data-fps="30">30 FPS</button><button data-fps="60">60 FPS</button></div></div>
+          <div class="dcr-row"><span class="dcr-lbl">Ton mitübertragen</span>
+            <button class="dcr-sw" role="switch" aria-label="Ton mitübertragen" data-act="audio"></button></div>
           <div class="dcr-f">
             <button class="dcr-link" data-act="system">Windows-Auswahl (mit Ton)</button>
             <div class="dcr-btns"><button class="dcr-b g" data-act="cancel">Abbrechen</button><button class="dcr-b p" data-act="ok">Live gehen</button></div>
@@ -237,6 +250,7 @@
         ov.querySelectorAll("[data-fps]").forEach((b) =>
           b.setAttribute("aria-pressed", Number(b.dataset.fps) === st.fps),
         );
+        ov.querySelector(".dcr-sw").setAttribute("aria-checked", st.audio);
         ov.querySelectorAll(".dcr-item").forEach((b) =>
           b.setAttribute(
             "aria-pressed",
@@ -252,7 +266,8 @@
       const done = (result) => {
         document.removeEventListener("keydown", onKey, true);
         ov.remove();
-        if (result && !result.system) store.set({ fps: st.fps });
+        if (result && !result.system)
+          store.set({ fps: st.fps, audio: st.audio });
         resolve(result);
       };
       const onKey = (e) => {
@@ -274,15 +289,22 @@
         } else if (t.dataset.fps) st.fps = Number(t.dataset.fps);
         else if (t.dataset.id)
           st.sel = { kind: st.tab, id: Number(t.dataset.id) };
+        else if (t.dataset.act === "audio") st.audio = !st.audio;
         else if (t.dataset.act === "cancel") return done(null);
         else if (t.dataset.act === "system") return done({ system: true });
         else if (t.dataset.act === "ok" && st.sel)
-          return done({ ...st.sel, fps: st.fps });
+          return done({ ...st.sel, fps: st.fps, audio: st.audio });
         sync();
       });
       ov.addEventListener("dblclick", (e) => {
         const t = e.target.closest(".dcr-item");
-        if (t) done({ kind: st.tab, id: Number(t.dataset.id), fps: st.fps });
+        if (t)
+          done({
+            kind: st.tab,
+            id: Number(t.dataset.id),
+            fps: st.fps,
+            audio: st.audio,
+          });
       });
       document.addEventListener("keydown", onKey, true);
       renderList();
@@ -347,6 +369,11 @@
       w: a.w,
       h: a.h,
     });
-    return new MediaStream([gen]);
+    const tracks = [gen];
+    if (choice.audio && D.startSystemAudio) {
+      const at = D.startSystemAudio();
+      if (at) tracks.push(at);
+    }
+    return new MediaStream(tracks);
   };
 })();

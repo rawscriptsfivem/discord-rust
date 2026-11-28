@@ -21,7 +21,7 @@ pub fn start(sink: impl Fn(Vec<(u32, String)>) + Send + 'static) {
         let mut last: Vec<String> = Vec::new();
         loop {
             if ENABLED.load(Ordering::SeqCst) {
-                let procs = scan();
+                let procs = scan_procs();
                 let mut key: Vec<String> = procs.iter().map(|(_, p)| p.clone()).collect();
                 key.sort();
                 if key != last {
@@ -36,7 +36,7 @@ pub fn start(sink: impl Fn(Vec<(u32, String)>) + Send + 'static) {
     });
 }
 
-fn scan() -> Vec<(u32, String)> {
+fn scan_procs() -> Vec<(u32, String)> {
     let mut out: Vec<(u32, String)> = Vec::new();
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -49,7 +49,7 @@ fn scan() -> Vec<(u32, String)> {
             loop {
                 let pid = e.th32ProcessID;
                 if pid > 4 {
-                    if let Some(path) = image_path(pid) {
+                    if let Some(path) = exe_path(pid) {
                         let p = path.replace('\\', "/").to_lowercase();
                         if !p.starts_with("c:/windows/") && !out.iter().any(|(_, x)| *x == p) {
                             out.push((pid, p));
@@ -66,7 +66,7 @@ fn scan() -> Vec<(u32, String)> {
     out
 }
 
-fn image_path(pid: u32) -> Option<String> {
+fn exe_path(pid: u32) -> Option<String> {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {

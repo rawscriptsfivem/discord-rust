@@ -1,9 +1,12 @@
 #![windows_subsystem = "windows"]
 
+mod audio;
 mod capture;
+mod devtest;
 mod games;
 mod ptt;
 mod rpc;
+mod security;
 mod share;
 
 use std::collections::HashMap;
@@ -36,7 +39,7 @@ const APP_NAME: &str = "Discord Rust";
 const START_URL: &str = "https://discord.com/app";
 const ICON_RES: u16 = 1;
 
-const INTERNAL_HOSTS: &[&str] = &[
+const OK_HOSTS: &[&str] = &[
     "discord.com",
     "discordapp.com",
     "discord.gg",
@@ -49,7 +52,7 @@ const INTERNAL_HOSTS: &[&str] = &[
 ];
 
 const BROWSER_ARGS: &str = concat!(
-    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling",
+    "--disable-features=msWebOOUI,msPdfOOUI,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling",
     " --disable-background-timer-throttling",
     " --disable-renderer-backgrounding",
     " --disable-backgrounding-occluded-windows",
@@ -60,7 +63,11 @@ const BROWSER_ARGS: &str = concat!(
 );
 
 const INIT_SCRIPT: &str = concat!(
+    include_str!("../assets/privacy.js"),
+    "\n",
     include_str!("../assets/inject.js"),
+    "\n",
+    include_str!("../assets/voice.js"),
     "\n",
     include_str!("../assets/screenshare.js"),
     "\n",
@@ -80,9 +87,21 @@ enum UserEvent {
     ShareList,
     ShareStart(String),
     ShareStop,
+    AudioStart(audio::Kind, String),
+    AudioStop(audio::Kind),
+    Audio(audio::AudioEvent),
+}
+
+struct AudioRunning {
+    session: audio::AudioSession,
+    buffer: ICoreWebView2SharedBuffer,
 }
 
 fn main() {
+    if let Some(cmd) = std::env::args().nth(1).filter(|a| a.starts_with("--dev")) {
+        devtest::run(&cmd);
+        return;
+    }
     if !acquire_single_instance() {
         focus_existing_window();
         return;
@@ -108,6 +127,7 @@ fn main() {
     });
     ptt::set_key(settings.ptt_key);
     ptt::set_enabled(settings.ptt_enabled);
+    audio::set_noise_suppression(settings.noise_suppression);
 
     let proxy = event_loop.create_proxy();
     rpc::start(move |e| {
@@ -134,10 +154,30 @@ fn main() {
         .with_additional_browser_args(BROWSER_ARGS)
         .with_background_color((49, 51, 56, 255))
         .with_devtools(cfg!(debug_assertions))
+        .with_browser_accelerator_keys(cfg!(debug_assertions))
         .with_initialization_script(INIT_SCRIPT)
         .with_ipc_handler(move |req| {
+            // only discord.com is allowed to talk to us, embeds/iframes get ignored
+            if !security::ipc_allowed(&req.uri().to_string()) {
+                return;
+            }
             let body = req.body();
-            if body == "ready" {
+            if let Some(rest) = body.strip_prefix("audio:start:") {
+                let (kind, device) = rest.split_once(':').unwrap_or((rest, ""));
+                let kind = if kind == "sys" {
+                    audio::Kind::System
+                } else {
+                    audio::Kind::Mic
+                };
+                let _ = proxy.send_event(UserEvent::AudioStart(kind, device.to_string()));
+            } else if let Some(kind) = body.strip_prefix("audio:stop:") {
+                let kind = if kind == "sys" {
+                    audio::Kind::System
+                } else {
+                    audio::Kind::Mic
+                };
+                let _ = proxy.send_event(UserEvent::AudioStop(kind));
+            } else if body == "ready" {
                 let _ = proxy.send_event(UserEvent::PageReady);
             } else if body == "share:list" {
                 let _ = proxy.send_event(UserEvent::ShareList);
@@ -146,7 +186,7 @@ fn main() {
             } else if let Some(j) = body.strip_prefix("share:start:") {
                 let _ = proxy.send_event(UserEvent::ShareStart(j.to_string()));
             } else if let Some(line) = body.strip_prefix("log:") {
-                write_log(line);
+                log_line(line);
             } else if let Some(n) = body.strip_prefix("unread:") {
                 if let Ok(n) = n.parse::<u32>() {
                     let _ = proxy.send_event(UserEvent::Unread(n));
@@ -154,7 +194,7 @@ fn main() {
             }
         })
         .with_navigation_handler(|url| {
-            if is_internal(&url) {
+            if is_discord_url(&url) {
                 true
             } else {
                 let _ = open::that_detached(&url);
@@ -162,7 +202,7 @@ fn main() {
             }
         })
         .with_new_window_req_handler(|url, _features| {
-            if is_internal(&url) && url.contains("/oauth2/") {
+            if is_discord_url(&url) && url.contains("/oauth2/") {
                 return wry::NewWindowResponse::Allow;
             }
             let _ = open::that_detached(&url);
@@ -170,6 +210,7 @@ fn main() {
         })
         .build(&window)
         .expect("WebView2 konnte nicht gestartet werden – ist die WebView2 Runtime installiert?");
+    security::harden_webview(&webview);
 
     let item_show = MenuItem::new("Discord Rust öffnen", true, None);
     let item_ptt = CheckMenuItem::new(
@@ -185,11 +226,21 @@ fn main() {
         settings.rpc_enabled,
         None,
     );
+    let item_voice = CheckMenuItem::new("Voice-Engine (Rust)", true, settings.voice_native, None);
+    let item_ns = CheckMenuItem::new(
+        "KI-Rauschunterdrückung",
+        settings.voice_native,
+        settings.noise_suppression,
+        None,
+    );
     let item_reload = MenuItem::new("Neu laden", true, None);
     let item_quit = MenuItem::new("Beenden", true, None);
     let menu = Menu::new();
     let _ = menu.append_items(&[
         &item_show,
+        &PredefinedMenuItem::separator(),
+        &item_voice,
+        &item_ns,
         &PredefinedMenuItem::separator(),
         &item_ptt,
         &item_key,
@@ -200,12 +251,14 @@ fn main() {
     ]);
 
     let mut tray: Option<TrayIcon> = None;
-    let mut rpc_state: HashMap<u32, String> = HashMap::new();
-    let mut last_procs: String = String::from("[]");
-    let mut share_session: Option<capture::Session> = None;
-    let mut share_buffer: Option<ICoreWebView2SharedBuffer> = None;
-    let mut share_generation: u32 = 0;
-    let cap_proxy = event_loop.create_proxy();
+    let mut rpc_acts: HashMap<u32, String> = HashMap::new();
+    let mut procs_json: String = String::from("[]");
+    let mut cap_sess: Option<capture::Session> = None;
+    let mut cap_buf: Option<ICoreWebView2SharedBuffer> = None;
+    let mut cap_gen: u32 = 0;
+    let cap_px = event_loop.create_proxy();
+    let mut audios: HashMap<&'static str, AudioRunning> = HashMap::new();
+    let mut audio_gen: u32 = 0;
 
     event_loop.run(move |event, _target, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -245,7 +298,7 @@ fn main() {
                     item_ptt.set_checked(settings.ptt_enabled);
                     settings.save();
                     ptt::set_enabled(settings.ptt_enabled);
-                    push_mode(&webview, &settings);
+                    send_ptt_mode(&webview, &settings);
                 } else if e.id == *item_key.id() {
                     ptt::start_capture();
                     show_window(&window);
@@ -259,8 +312,20 @@ fn main() {
                         settings.rpc_enabled
                     ));
                     if settings.rpc_enabled {
-                        resend_presence(&webview, &rpc_state, &last_procs);
+                        resend_rpc_stuff(&webview, &rpc_acts, &procs_json);
                     }
+                } else if e.id == *item_voice.id() {
+                    settings.voice_native = item_voice.is_checked();
+                    settings.save();
+                    item_ns.set_enabled(settings.voice_native);
+                    let _ = webview.evaluate_script(&format!(
+                        "window.__dcr&&window.__dcr.setVoiceNative&&window.__dcr.setVoiceNative({})",
+                        settings.voice_native
+                    ));
+                } else if e.id == *item_ns.id() {
+                    settings.noise_suppression = item_ns.is_checked();
+                    settings.save();
+                    audio::set_noise_suppression(settings.noise_suppression);
                 } else if e.id == *item_reload.id() {
                     let _ = webview.reload();
                 } else if e.id == *item_quit.id() {
@@ -287,7 +352,7 @@ fn main() {
                     item_key.set_text(settings.key_label());
                     item_ptt.set_enabled(true);
                     item_ptt.set_checked(true);
-                    push_mode(&webview, &settings);
+                    send_ptt_mode(&webview, &settings);
                 }
             }
 
@@ -300,14 +365,14 @@ fn main() {
                         })
                         .to_string();
                         if activity.is_null() {
-                            rpc_state.remove(&socket);
+                            rpc_acts.remove(&socket);
                         } else {
-                            rpc_state.insert(socket, p.clone());
+                            rpc_acts.insert(socket, p.clone());
                         }
                         p
                     }
                     rpc::RpcEvent::Closed { socket } => {
-                        rpc_state.remove(&socket);
+                        rpc_acts.remove(&socket);
                         serde_json::json!({ "socket": socket, "closed": true }).to_string()
                     }
                 };
@@ -319,10 +384,10 @@ fn main() {
             }
 
             Event::UserEvent(UserEvent::Procs(procs)) => {
-                last_procs = serde_json::to_string(&procs).unwrap_or_else(|_| "[]".into());
+                procs_json = serde_json::to_string(&procs).unwrap_or_else(|_| "[]".into());
                 if settings.rpc_enabled {
                     let _ = webview.evaluate_script(&format!(
-                        "window.__dcr&&window.__dcr.procs&&window.__dcr.procs({last_procs})"
+                        "window.__dcr&&window.__dcr.procs&&window.__dcr.procs({procs_json})"
                     ));
                 }
             }
@@ -335,47 +400,49 @@ fn main() {
             }
 
             Event::UserEvent(UserEvent::ShareStart(j)) => {
-                if let Some(s) = share_session.take() {
+                if let Some(s) = cap_sess.take() {
                     s.stop();
                 }
-                close_buffer(&mut share_buffer);
+                close_buf(&mut cap_buf);
                 let v: serde_json::Value = serde_json::from_str(&j).unwrap_or_default();
                 let kind = v["kind"].as_str().unwrap_or("monitor").to_string();
                 let id = v["id"].as_u64().unwrap_or(0) as usize;
                 let fps = v["fps"].as_u64().unwrap_or(60) as u32;
-                let p = cap_proxy.clone();
-                share_session = capture::start(&kind, id, fps, move |e| {
+                let p = cap_px.clone();
+                cap_sess = capture::start(&kind, id, fps, move |e| {
                     let _ = p.send_event(UserEvent::Cap(e));
                 });
-                write_log(&format!("native-start kind={kind} fps={fps} ok={}", share_session.is_some()));
-                if share_session.is_none() {
+                log_line(&format!("native-start kind={kind} fps={fps} ok={}", cap_sess.is_some()));
+                if cap_sess.is_none() {
                     let _ = webview.evaluate_script("window.__dcr&&window.__dcr.shareEnded&&window.__dcr.shareEnded()");
                 }
             }
 
             Event::UserEvent(UserEvent::ShareStop) => {
-                if let Some(s) = share_session.take() {
+                if let Some(s) = cap_sess.take() {
                     s.stop();
                 }
-                close_buffer(&mut share_buffer);
+                close_buf(&mut cap_buf);
             }
 
             Event::UserEvent(UserEvent::Cap(capture::CapEvent::NeedBuffer { w, h })) => {
-                if let Some(s) = &share_session {
-                    close_buffer(&mut share_buffer);
-                    share_generation += 1;
-                    match create_shared_buffer(&webview, w, h, share_generation) {
+                if let Some(s) = &cap_sess {
+                    close_buf(&mut cap_buf);
+                    cap_gen += 1;
+                    let size = w as u64 * h as u64 * 4 * capture::SLOTS as u64;
+                    let meta = serde_json::json!({ "generation": cap_gen, "w": w, "h": h, "slots": capture::SLOTS });
+                    match send_buf_to_page(&webview, size, meta) {
                         Some((buf, ptr)) => {
-                            s.set_target(ptr, w, h, share_generation);
-                            share_buffer = Some(buf);
+                            s.set_target(ptr, w, h, cap_gen);
+                            cap_buf = Some(buf);
                         }
-                        None => write_log(&format!("buffer-failed {w}x{h}")),
+                        None => log_line(&format!("buffer-failed {w}x{h}")),
                     }
                 }
             }
 
             Event::UserEvent(UserEvent::Cap(capture::CapEvent::Frame { generation, slot, ts })) => {
-                if share_session.is_some() {
+                if cap_sess.is_some() {
                     let _ = webview.evaluate_script(&format!(
                         "window.__dcr&&window.__dcr.frame&&window.__dcr.frame({generation},{slot},{ts})"
                     ));
@@ -383,17 +450,68 @@ fn main() {
             }
 
             Event::UserEvent(UserEvent::Cap(capture::CapEvent::Ended)) => {
-                if let Some(s) = share_session.take() {
+                if let Some(s) = cap_sess.take() {
                     s.stop();
                 }
-                close_buffer(&mut share_buffer);
+                close_buf(&mut cap_buf);
                 let _ = webview.evaluate_script("window.__dcr&&window.__dcr.shareEnded&&window.__dcr.shareEnded()");
             }
 
+            Event::UserEvent(UserEvent::AudioStart(kind, device)) => {
+                kill_audio(&mut audios, kind);
+                audio_gen += 1;
+                let ch = kind.channels();
+                let bytes = audio::slot_bytes(ch);
+                let meta = serde_json::json!({
+                    "type": "audio", "kind": kind.name(), "generation": audio_gen,
+                    "slotBytes": bytes, "channels": ch, "frames": audio::CHUNK, "rate": audio::RATE
+                });
+                match send_buf_to_page(&webview, (bytes * audio::SLOTS) as u64, meta) {
+                    Some((buffer, ptr)) => {
+                        let p = cap_px.clone();
+                        let session = audio::start(kind, ptr, audio_gen, device, move |e| {
+                            let _ = p.send_event(UserEvent::Audio(e));
+                        });
+                        audios.insert(kind.name(), AudioRunning { session, buffer });
+                        log_line(&format!("audio-start {}", kind.name()));
+                    }
+                    None => {
+                        log_line("audio-buffer-failed");
+                        let _ = webview.evaluate_script(&format!(
+                            "window.__dcr&&window.__dcr.audioEnded&&window.__dcr.audioEnded('{}')",
+                            kind.name()
+                        ));
+                    }
+                }
+            }
+
+            Event::UserEvent(UserEvent::AudioStop(kind)) => kill_audio(&mut audios, kind),
+
+            Event::UserEvent(UserEvent::Audio(audio::AudioEvent::Chunk { kind, generation, slot, ts })) => {
+                if generation == audio_gen || audios.contains_key(kind.name()) {
+                    let _ = webview.evaluate_script(&format!(
+                        "window.__dcr&&window.__dcr.audio&&window.__dcr.audio('{}',{generation},{slot},{ts})",
+                        kind.name()
+                    ));
+                }
+            }
+
+            Event::UserEvent(UserEvent::Audio(audio::AudioEvent::Ended { kind })) => {
+                kill_audio(&mut audios, kind);
+                let _ = webview.evaluate_script(&format!(
+                    "window.__dcr&&window.__dcr.audioEnded&&window.__dcr.audioEnded('{}')",
+                    kind.name()
+                ));
+            }
+
             Event::UserEvent(UserEvent::PageReady) => {
-                push_mode(&webview, &settings);
+                send_ptt_mode(&webview, &settings);
+                let _ = webview.evaluate_script(&format!(
+                    "window.__dcr&&window.__dcr.setVoiceNative&&window.__dcr.setVoiceNative({})",
+                    settings.voice_native
+                ));
                 if settings.rpc_enabled {
-                    resend_presence(&webview, &rpc_state, &last_procs);
+                    resend_rpc_stuff(&webview, &rpc_acts, &procs_json);
                 }
             }
 
@@ -418,7 +536,7 @@ fn main() {
     });
 }
 
-fn push_mode(webview: &WebView, s: &Settings) {
+fn send_ptt_mode(webview: &WebView, s: &Settings) {
     let key = s.ptt_key_name.replace('\\', "\\\\").replace('\'', "\\'");
     let _ = webview.evaluate_script(&format!(
         "window.__dcr&&window.__dcr.setMode({}, '{}')",
@@ -426,8 +544,8 @@ fn push_mode(webview: &WebView, s: &Settings) {
     ));
 }
 
-fn resend_presence(webview: &WebView, rpc_state: &HashMap<u32, String>, procs: &str) {
-    for p in rpc_state.values() {
+fn resend_rpc_stuff(webview: &WebView, rpc_acts: &HashMap<u32, String>, procs: &str) {
+    for p in rpc_acts.values() {
         let _ = webview.evaluate_script(&format!(
             "window.__dcr&&window.__dcr.rpc&&window.__dcr.rpc({p})"
         ));
@@ -437,15 +555,13 @@ fn resend_presence(webview: &WebView, rpc_state: &HashMap<u32, String>, procs: &
     ));
 }
 
-fn create_shared_buffer(
+fn send_buf_to_page(
     webview: &WebView,
-    w: u32,
-    h: u32,
-    generation: u32,
+    size: u64,
+    meta: serde_json::Value,
 ) -> Option<(ICoreWebView2SharedBuffer, usize)> {
     unsafe {
         let env: ICoreWebView2Environment12 = webview.environment().cast().ok()?;
-        let size = w as u64 * h as u64 * 4 * capture::SLOTS as u64;
         let buf = env.CreateSharedBuffer(size).ok()?;
         let mut ptr: *mut u8 = std::ptr::null_mut();
         buf.Buffer(&mut ptr).ok()?;
@@ -453,17 +569,23 @@ fn create_shared_buffer(
             return None;
         }
         let core: ICoreWebView2_17 = webview.webview().cast().ok()?;
-        let meta = HSTRING::from(
-            serde_json::json!({ "generation": generation, "w": w, "h": h, "slots": capture::SLOTS })
-                .to_string(),
-        );
+        let meta = HSTRING::from(meta.to_string());
         core.PostSharedBufferToScript(&buf, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY, &meta)
             .ok()?;
         Some((buf, ptr as usize))
     }
 }
 
-fn close_buffer(buf: &mut Option<ICoreWebView2SharedBuffer>) {
+fn kill_audio(slots: &mut HashMap<&'static str, AudioRunning>, kind: audio::Kind) {
+    if let Some(a) = slots.remove(kind.name()) {
+        a.session.stop();
+        unsafe {
+            let _ = a.buffer.Close();
+        }
+    }
+}
+
+fn close_buf(buf: &mut Option<ICoreWebView2SharedBuffer>) {
     if let Some(b) = buf.take() {
         unsafe {
             let _ = b.Close();
@@ -471,7 +593,7 @@ fn close_buffer(buf: &mut Option<ICoreWebView2SharedBuffer>) {
     }
 }
 
-fn write_log(line: &str) {
+fn log_line(line: &str) {
     let path = app_dir().join("stream.log");
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
@@ -492,7 +614,7 @@ fn show_window(window: &Window) {
     window.set_focus();
 }
 
-fn is_internal(url: &str) -> bool {
+fn is_discord_url(url: &str) -> bool {
     if url.starts_with("about:") || url.starts_with("data:") || url.starts_with("blob:") {
         return true;
     }
@@ -502,7 +624,7 @@ fn is_internal(url: &str) -> bool {
         .and_then(|rest| rest.split(['/', '?', '#']).next())
         .map(|h| h.split(':').next().unwrap_or(h).to_ascii_lowercase())
         .unwrap_or_default();
-    INTERNAL_HOSTS
+    OK_HOSTS
         .iter()
         .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }

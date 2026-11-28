@@ -1,11 +1,21 @@
 #![windows_subsystem = "windows"]
 
+mod capture;
 mod games;
 mod ptt;
 mod rpc;
+mod share;
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::PathBuf;
+
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY, ICoreWebView2_17, ICoreWebView2Environment12,
+    ICoreWebView2SharedBuffer,
+};
+use windows_core::{HSTRING, Interface};
+use wry::WebViewExtWindows;
 
 use tao::{
     dpi::LogicalSize,
@@ -66,6 +76,10 @@ enum UserEvent {
     Procs(Vec<(u32, String)>),
     Unread(u32),
     PageReady,
+    Cap(capture::CapEvent),
+    ShareList,
+    ShareStart(String),
+    ShareStop,
 }
 
 fn main() {
@@ -87,6 +101,8 @@ fn main() {
     })));
 
     let proxy = event_loop.create_proxy();
+    share::start_indicator_hider();
+
     ptt::install(move |e| {
         let _ = proxy.send_event(UserEvent::Hook(e));
     });
@@ -123,6 +139,14 @@ fn main() {
             let body = req.body();
             if body == "ready" {
                 let _ = proxy.send_event(UserEvent::PageReady);
+            } else if body == "share:list" {
+                let _ = proxy.send_event(UserEvent::ShareList);
+            } else if body == "share:stop" {
+                let _ = proxy.send_event(UserEvent::ShareStop);
+            } else if let Some(j) = body.strip_prefix("share:start:") {
+                let _ = proxy.send_event(UserEvent::ShareStart(j.to_string()));
+            } else if let Some(line) = body.strip_prefix("log:") {
+                write_log(line);
             } else if let Some(n) = body.strip_prefix("unread:") {
                 if let Ok(n) = n.parse::<u32>() {
                     let _ = proxy.send_event(UserEvent::Unread(n));
@@ -178,6 +202,10 @@ fn main() {
     let mut tray: Option<TrayIcon> = None;
     let mut rpc_state: HashMap<u32, String> = HashMap::new();
     let mut last_procs: String = String::from("[]");
+    let mut share_session: Option<capture::Session> = None;
+    let mut share_buffer: Option<ICoreWebView2SharedBuffer> = None;
+    let mut share_generation: u32 = 0;
+    let cap_proxy = event_loop.create_proxy();
 
     event_loop.run(move |event, _target, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -299,6 +327,69 @@ fn main() {
                 }
             }
 
+            Event::UserEvent(UserEvent::ShareList) => {
+                let list = capture::list_sources();
+                let _ = webview.evaluate_script(&format!(
+                    "window.__dcr&&window.__dcr.shareList&&window.__dcr.shareList({list})"
+                ));
+            }
+
+            Event::UserEvent(UserEvent::ShareStart(j)) => {
+                if let Some(s) = share_session.take() {
+                    s.stop();
+                }
+                close_buffer(&mut share_buffer);
+                let v: serde_json::Value = serde_json::from_str(&j).unwrap_or_default();
+                let kind = v["kind"].as_str().unwrap_or("monitor").to_string();
+                let id = v["id"].as_u64().unwrap_or(0) as usize;
+                let fps = v["fps"].as_u64().unwrap_or(60) as u32;
+                let p = cap_proxy.clone();
+                share_session = capture::start(&kind, id, fps, move |e| {
+                    let _ = p.send_event(UserEvent::Cap(e));
+                });
+                write_log(&format!("native-start kind={kind} fps={fps} ok={}", share_session.is_some()));
+                if share_session.is_none() {
+                    let _ = webview.evaluate_script("window.__dcr&&window.__dcr.shareEnded&&window.__dcr.shareEnded()");
+                }
+            }
+
+            Event::UserEvent(UserEvent::ShareStop) => {
+                if let Some(s) = share_session.take() {
+                    s.stop();
+                }
+                close_buffer(&mut share_buffer);
+            }
+
+            Event::UserEvent(UserEvent::Cap(capture::CapEvent::NeedBuffer { w, h })) => {
+                if let Some(s) = &share_session {
+                    close_buffer(&mut share_buffer);
+                    share_generation += 1;
+                    match create_shared_buffer(&webview, w, h, share_generation) {
+                        Some((buf, ptr)) => {
+                            s.set_target(ptr, w, h, share_generation);
+                            share_buffer = Some(buf);
+                        }
+                        None => write_log(&format!("buffer-failed {w}x{h}")),
+                    }
+                }
+            }
+
+            Event::UserEvent(UserEvent::Cap(capture::CapEvent::Frame { generation, slot, ts })) => {
+                if share_session.is_some() {
+                    let _ = webview.evaluate_script(&format!(
+                        "window.__dcr&&window.__dcr.frame&&window.__dcr.frame({generation},{slot},{ts})"
+                    ));
+                }
+            }
+
+            Event::UserEvent(UserEvent::Cap(capture::CapEvent::Ended)) => {
+                if let Some(s) = share_session.take() {
+                    s.stop();
+                }
+                close_buffer(&mut share_buffer);
+                let _ = webview.evaluate_script("window.__dcr&&window.__dcr.shareEnded&&window.__dcr.shareEnded()");
+            }
+
             Event::UserEvent(UserEvent::PageReady) => {
                 push_mode(&webview, &settings);
                 if settings.rpc_enabled {
@@ -344,6 +435,55 @@ fn resend_presence(webview: &WebView, rpc_state: &HashMap<u32, String>, procs: &
     let _ = webview.evaluate_script(&format!(
         "window.__dcr&&window.__dcr.procs&&window.__dcr.procs({procs})"
     ));
+}
+
+fn create_shared_buffer(
+    webview: &WebView,
+    w: u32,
+    h: u32,
+    generation: u32,
+) -> Option<(ICoreWebView2SharedBuffer, usize)> {
+    unsafe {
+        let env: ICoreWebView2Environment12 = webview.environment().cast().ok()?;
+        let size = w as u64 * h as u64 * 4 * capture::SLOTS as u64;
+        let buf = env.CreateSharedBuffer(size).ok()?;
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        buf.Buffer(&mut ptr).ok()?;
+        if ptr.is_null() {
+            return None;
+        }
+        let core: ICoreWebView2_17 = webview.webview().cast().ok()?;
+        let meta = HSTRING::from(
+            serde_json::json!({ "generation": generation, "w": w, "h": h, "slots": capture::SLOTS })
+                .to_string(),
+        );
+        core.PostSharedBufferToScript(&buf, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY, &meta)
+            .ok()?;
+        Some((buf, ptr as usize))
+    }
+}
+
+fn close_buffer(buf: &mut Option<ICoreWebView2SharedBuffer>) {
+    if let Some(b) = buf.take() {
+        unsafe {
+            let _ = b.Close();
+        }
+    }
+}
+
+fn write_log(line: &str) {
+    let path = app_dir().join("stream.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "{t} {line}");
+    }
 }
 
 fn show_window(window: &Window) {

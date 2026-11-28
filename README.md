@@ -18,7 +18,7 @@ Discord Rust wraps the official Discord web app in a native Rust window ([tao](h
 - **Lightweight** – a ~1.5 MB executable that uses the WebView2 runtime already shipped with Windows instead of bundling Chromium.
 - **System tray** – closing the window minimizes to the tray; left-click to restore, right-click for the menu.
 - **Global push-to-talk** – works while a game or any other app is focused. Supports any keyboard key, mouse 4/5 and middle click. Respects Discord's own mute.
-- **Custom screen share picker** – choose full screen or a single window, optimize for motion (games, video) or detail (text, code), and toggle system audio.
+- **Native screen share** – screens and windows are captured in Rust (DXGI Desktop Duplication / Windows Graphics Capture) and streamed at a steady 30 or 60 FPS. Built-in source picker, no extra Windows dialog and no "sharing your screen" bar. For system audio, the picker offers the standard Windows dialog as a fallback.
 - **Game detection** – running games are matched against Discord's public list of detectable applications and shown as "Playing …".
 - **Rich Presence server** – listens on `\\.\pipe\discord-ipc-N`, so games using the Discord SDK / RPC can set their status just like with the official client.
 - **No background throttling** – voice and streams keep running smoothly while minimized or hidden.
@@ -70,9 +70,11 @@ src/
   ptt.rs          low-level keyboard/mouse hooks, settings
   rpc.rs          discord-ipc named pipe server
   games.rs        process scanner for game detection
+  capture.rs      native screen/window capture into a shared buffer
+  share.rs        hides the "sharing your screen" bar
 assets/
   inject.js       microphone control, PTT indicator, unread counter
-  screenshare.js  screen share picker
+  screenshare.js  source picker, turns captured frames into a video track
   presence.js     bridge for game activity / Rich Presence
   make-icon.ps1   generates app.ico / app.png
 app.rc            Windows resources (icon, version info)
@@ -86,6 +88,7 @@ These features of the official desktop app depend on closed-source native module
 - Discord's native voice engine and Krisp noise suppression (standard WebRTC audio is used instead)
 - In-game overlay
 - Clips
+- System audio with the native capture (use the Windows dialog option in the picker instead)
 - Hardware-accelerated game capture for streaming
 
 ## Disclaimer

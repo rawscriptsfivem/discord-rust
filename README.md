@@ -35,7 +35,7 @@ Discord Rust wraps the official Discord web app in a native Rust window ([tao](h
 ## Build & install
 
 ```powershell
-git clone https://github.com/<your-name>/discord-rust.git
+git clone https://github.com/rawscriptsfivem/discord-rust.git
 cd discord-rust
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```

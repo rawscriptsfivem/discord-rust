@@ -8,6 +8,7 @@ mod ptt;
 mod rpc;
 mod security;
 mod share;
+mod vencord;
 
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -72,6 +73,8 @@ const INIT_SCRIPT: &str = concat!(
     include_str!("../assets/screenshare.js"),
     "\n",
     include_str!("../assets/presence.js"),
+    "\n",
+    include_str!("../assets/hide-no-access.js"),
 );
 
 #[derive(Debug)]
@@ -108,6 +111,17 @@ fn main() {
     }
 
     let mut settings = Settings::load();
+    if settings.vencord_enabled {
+        if let Err(e) = vencord::ensure(false) {
+            log_line(&format!("vencord-ensure: {e}"));
+        }
+    }
+    let vencord_script = if settings.vencord_enabled {
+        vencord::init_script()
+    } else {
+        None
+    };
+
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
 
     let proxy = event_loop.create_proxy();
@@ -149,12 +163,16 @@ fn main() {
 
     let mut web_context = WebContext::new(Some(app_dir().join("WebView")));
     let proxy = event_loop.create_proxy();
-    let webview = WebViewBuilder::new_with_web_context(&mut web_context)
+    let mut webview_builder = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url(START_URL)
         .with_additional_browser_args(BROWSER_ARGS)
         .with_background_color((49, 51, 56, 255))
         .with_devtools(cfg!(debug_assertions))
-        .with_browser_accelerator_keys(cfg!(debug_assertions))
+        .with_browser_accelerator_keys(cfg!(debug_assertions));
+    if let Some(script) = vencord_script {
+        webview_builder = webview_builder.with_initialization_script(script);
+    }
+    let webview = webview_builder
         .with_initialization_script(INIT_SCRIPT)
         .with_ipc_handler(move |req| {
             // only discord.com is allowed to talk to us, embeds/iframes get ignored
@@ -202,7 +220,10 @@ fn main() {
             }
         })
         .with_new_window_req_handler(|url, _features| {
-            if is_discord_url(&url) && url.contains("/oauth2/") {
+            // OAuth + Vencord QuickCSS (about:blank Monaco popup)
+            if url.starts_with("about:blank")
+                || (is_discord_url(&url) && url.contains("/oauth2/"))
+            {
                 return wry::NewWindowResponse::Allow;
             }
             let _ = open::that_detached(&url);
@@ -233,6 +254,13 @@ fn main() {
         settings.noise_suppression,
         None,
     );
+    let item_vencord = CheckMenuItem::new(
+        "Vencord",
+        true,
+        settings.vencord_enabled,
+        None,
+    );
+    let item_vencord_update = MenuItem::new("Vencord aktualisieren", settings.vencord_enabled, None);
     let item_reload = MenuItem::new("Neu laden", true, None);
     let item_quit = MenuItem::new("Beenden", true, None);
     let menu = Menu::new();
@@ -245,6 +273,9 @@ fn main() {
         &item_ptt,
         &item_key,
         &item_rpc,
+        &PredefinedMenuItem::separator(),
+        &item_vencord,
+        &item_vencord_update,
         &PredefinedMenuItem::separator(),
         &item_reload,
         &item_quit,
@@ -326,6 +357,27 @@ fn main() {
                     settings.noise_suppression = item_ns.is_checked();
                     settings.save();
                     audio::set_noise_suppression(settings.noise_suppression);
+                } else if e.id == *item_vencord.id() {
+                    settings.vencord_enabled = item_vencord.is_checked();
+                    settings.save();
+                    item_vencord_update.set_enabled(settings.vencord_enabled);
+                    // Init-Scripts werden nur beim Start registriert – Neustart nötig.
+                    log_line(if settings.vencord_enabled {
+                        "vencord: enabled – bitte App neu starten"
+                    } else {
+                        "vencord: disabled – bitte App neu starten"
+                    });
+                } else if e.id == *item_vencord_update.id() {
+                    match vencord::ensure(true) {
+                        Ok(()) => {
+                            log_line("vencord: updated – bitte App neu starten");
+                            item_vencord_update.set_text("Vencord aktualisiert (Neustart)");
+                        }
+                        Err(err) => {
+                            log_line(&format!("vencord-update: {err}"));
+                            item_vencord_update.set_text("Vencord-Update fehlgeschlagen");
+                        }
+                    }
                 } else if e.id == *item_reload.id() {
                     let _ = webview.reload();
                 } else if e.id == *item_quit.id() {

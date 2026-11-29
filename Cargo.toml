@@ -9,6 +9,7 @@ open = "5.4.5"
 serde_json = "1.0.154"
 tao = "0.38.0"
 tray-icon = "0.27.0"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
 wasapi = "0.27"
 webview2-com = "=0.39.1"
 windows-capture = "2.0.1"

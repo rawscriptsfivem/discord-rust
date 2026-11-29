@@ -13,6 +13,16 @@ New-Item -ItemType Directory -Force $dist | Out-Null
 $exe = Join-Path $dist 'discord-rust.exe'
 Copy-Item (Join-Path $env:CARGO_TARGET_DIR 'release\discord-rust.exe') $exe -Force
 
+# Prefetch Vencord web build so the first launch does not block on download
+$vcDir = Join-Path $env:LOCALAPPDATA 'DiscordRust\vencord'
+New-Item -ItemType Directory -Force $vcDir | Out-Null
+$vcBase = 'https://github.com/Vendicated/Vencord/releases/download/devbuild'
+foreach ($name in @('browser.js', 'browser.css')) {
+    $dest = Join-Path $vcDir $name
+    Write-Output "Vencord: $name"
+    Invoke-WebRequest -Uri "$vcBase/$name" -OutFile $dest -UseBasicParsing
+}
+
 $shell = New-Object -ComObject WScript.Shell
 $targets = @(
     (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Discord Rust.lnk'),

@@ -148,6 +148,7 @@ pub struct Settings {
     pub rpc_enabled: bool,
     pub voice_native: bool,
     pub noise_suppression: bool,
+    pub vencord_enabled: bool,
 }
 
 fn settings_path() -> PathBuf {
@@ -160,6 +161,7 @@ impl Settings {
             rpc_enabled: true,
             voice_native: true,
             noise_suppression: true,
+            vencord_enabled: true,
             ..Default::default()
         };
         if let Ok(text) = std::fs::read_to_string(settings_path()) {
@@ -172,6 +174,7 @@ impl Settings {
                         "rpc_enabled" => s.rpc_enabled = v.trim() == "1",
                         "voice_native" => s.voice_native = v.trim() == "1",
                         "noise_suppression" => s.noise_suppression = v.trim() == "1",
+                        "vencord_enabled" => s.vencord_enabled = v.trim() == "1",
                         _ => {}
                     }
                 }
@@ -185,13 +188,14 @@ impl Settings {
 
     pub fn save(&self) {
         let text = format!(
-            "ptt_enabled={}\nptt_key={}\nptt_key_name={}\nrpc_enabled={}\nvoice_native={}\nnoise_suppression={}\n",
+            "ptt_enabled={}\nptt_key={}\nptt_key_name={}\nrpc_enabled={}\nvoice_native={}\nnoise_suppression={}\nvencord_enabled={}\n",
             self.ptt_enabled as u8,
             self.ptt_key,
             self.ptt_key_name,
             self.rpc_enabled as u8,
             self.voice_native as u8,
-            self.noise_suppression as u8
+            self.noise_suppression as u8,
+            self.vencord_enabled as u8
         );
         let _ = std::fs::write(settings_path(), text);
     }

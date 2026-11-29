@@ -345,6 +345,71 @@ impl Room {
     }
 }
 
+struct AllPass {
+    buf: Vec<f32>,
+    pos: usize,
+    g: f32,
+}
+
+impl AllPass {
+    fn new(delay: usize, g: f32) -> Self {
+        Self {
+            buf: vec![0.0; delay],
+            pos: 0,
+            g,
+        }
+    }
+
+    fn run(&mut self, x: f32) -> f32 {
+        let old = self.buf[self.pos];
+        let w = x + self.g * old;
+        self.buf[self.pos] = w;
+        self.pos = (self.pos + 1) % self.buf.len();
+        old - self.g * w
+    }
+}
+
+// mono voice -> wide stereo. mid stays the voice, side is a smeared copy,
+// so both ears stay loud but it doesnt sound like one speaker in the middle anymore
+struct Widener {
+    chain: [AllPass; 3],
+    em: f32,
+    el: f32,
+    er: f32,
+}
+
+impl Widener {
+    fn new() -> Self {
+        Self {
+            chain: [
+                AllPass::new(241, 0.5),
+                AllPass::new(383, 0.5),
+                AllPass::new(557, 0.5),
+            ],
+            em: 0.0,
+            el: 0.0,
+            er: 0.0,
+        }
+    }
+
+    fn run(&mut self, m: f32, width: f32) -> (f32, f32) {
+        let mut s = m;
+        for a in self.chain.iter_mut() {
+            s = a.run(s);
+        }
+        let s = s * width;
+        let (l, r) = (m + s, m - s);
+        // fix: one ear was ~2.5db louder, keep both sides as loud as the plain voice
+        const A: f32 = 0.0004;
+        self.em += (m * m - self.em) * A;
+        self.el += (l * l - self.el) * A;
+        self.er += (r * r - self.er) * A;
+        let gl = (self.em / (self.el + 1e-9)).sqrt().clamp(0.5, 2.0);
+        let gr = (self.em / (self.er + 1e-9)).sqrt().clamp(0.5, 2.0);
+        (l * gl, r * gr)
+    }
+}
+
 struct MicFx {
     ns: Box<DenoiseState<'static>>,
     scratch: [f32; FRAME],
@@ -356,6 +421,7 @@ struct MicFx {
     ptt: f32,
     agc: f32,
     room: Room,
+    wide: Widener,
 }
 
 impl MicFx {
@@ -371,6 +437,7 @@ impl MicFx {
             ptt: 1.0,
             agc: 1.0,
             room: Room::new(),
+            wide: Widener::new(),
         }
     }
 
@@ -437,7 +504,7 @@ impl MicFx {
             self.agc = 1.0;
         }
 
-        let studio = PROFILE.load(Ordering::Relaxed) == 2;
+        let profile = PROFILE.load(Ordering::Relaxed);
         for i in 0..FRAME {
             self.gate += (gate_target - self.gate)
                 * if gate_target > self.gate {
@@ -447,7 +514,15 @@ impl MicFx {
                 };
             self.ptt += (ptt_target - self.ptt) * 0.01;
             let v = soft_clip(self.mono[i] * self.agc * self.gate * self.ptt);
-            let (a, b) = if studio { self.room.run(v) } else { (v, v) };
+            let (a, b) = match profile {
+                1 => self.wide.run(v, 0.6),
+                2 => {
+                    let (wl, wr) = self.wide.run(v, 0.45);
+                    let (rl, rr) = self.room.run(v);
+                    (wl + rl - v, wr + rr - v)
+                }
+                _ => (v, v),
+            };
             self.out[i * 2] = soft_clip(a);
             self.out[i * 2 + 1] = soft_clip(b);
         }
@@ -472,25 +547,30 @@ pub fn fx_selftest(profile: u8) -> (f32, f32, f32) {
     PROFILE.store(profile, Ordering::SeqCst);
     NS_ON.store(false, Ordering::SeqCst);
     let mut fx = MicFx::new();
-    let (mut pl, mut pr, mut diff) = (0f32, 0f32, 0f32);
+    let (mut pl, mut pr, mut diff, mut n) = (0f32, 0f32, 0f32, 0f32);
     let mut l = [0f32; FRAME];
     let r = [0f32; FRAME];
+    let (mut seed, mut lp) = (12345u32, 0f32);
     for f in 0..200 {
         for (i, s) in l.iter_mut().enumerate() {
             let t = (f * FRAME + i) as f32 / RATE as f32;
             let burst = if (t * 4.0).fract() < 0.5 { 1.0 } else { 0.0 };
-            *s = (t * 220.0 * std::f32::consts::TAU).sin() * 0.3 * burst;
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let noise = (seed >> 9) as f32 / (1u32 << 23) as f32 * 2.0 - 1.0;
+            lp += (noise - lp) * 0.3;
+            *s = (lp * 0.6 + (t * 180.0 * std::f32::consts::TAU).sin() * 0.15) * burst;
         }
         let out = fx.process(&l, &r);
         if f > 20 {
             for c in out.chunks_exact(2) {
-                pl = pl.max(c[0].abs());
-                pr = pr.max(c[1].abs());
+                pl += c[0] * c[0];
+                pr += c[1] * c[1];
+                n += 1.0;
                 diff = diff.max((c[0] - c[1]).abs());
             }
         }
     }
     PROFILE.store(old_p, Ordering::SeqCst);
     NS_ON.store(old_ns, Ordering::SeqCst);
-    (pl, pr, diff)
+    ((pl / n).sqrt(), (pr / n).sqrt(), diff)
 }

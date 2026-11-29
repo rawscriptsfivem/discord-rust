@@ -192,22 +192,55 @@
       m[0] + "\r\na=fmtp:" + m[1] + " stereo=1;sprop-stereo=1",
     );
   };
+  const pcs = new Set();
   for (const k of ["setLocalDescription", "setRemoteDescription"]) {
     const orig = RTCPeerConnection.prototype[k];
     RTCPeerConnection.prototype[k] = function (d, ...rest) {
+      pcs.add(this);
       if (enabled && profile !== "standard" && d && typeof d.sdp === "string") {
         try {
+          const before = d.sdp;
           d = { type: d.type, sdp: stereoSdp(d.sdp) };
+          if (d.sdp !== before) post("log:sdp-stereo " + k + " " + d.type);
         } catch {}
       }
       return orig.call(this, d, ...rest);
     };
   }
 
+  // dev: writes what the call really negotiated into stream.log, so we know if stereo made it
+  let lastStats = "";
+  setInterval(async () => {
+    for (const pc of pcs) {
+      if (pc.connectionState === "closed") {
+        pcs.delete(pc);
+        continue;
+      }
+      if (pc.connectionState !== "connected") continue;
+      try {
+        const st = await pc.getStats();
+        const codecs = {};
+        st.forEach((r) => {
+          if (r.type === "codec") codecs[r.id] = r;
+        });
+        st.forEach((r) => {
+          if (r.type !== "outbound-rtp" || r.kind !== "audio") return;
+          const c = codecs[r.codecId];
+          if (!c) return;
+          const line = `profile=${profile} out ch=${c.channels} fmtp=${c.sdpFmtpLine}`;
+          if (line !== lastStats) {
+            lastStats = line;
+            post("log:voice-stats " + line);
+          }
+        });
+      } catch {}
+    }
+  }, 10000);
+
   const PROFILES = [
     ["standard", "Standard", "Mono wie bei Discord, spart Bandbreite"],
-    ["stereo", "Stereo", "Deine Stimme auf beiden Ohren, volle Lautstärke"],
-    ["studio", "Studio", "Stereo mit leichtem Raumhall, klingt voller"],
+    ["stereo", "Stereo", "Breites Stereo, deine Stimme voll auf beiden Ohren"],
+    ["studio", "Studio", "Breites Stereo mit leichtem Raumhall, klingt voller"],
   ];
   const CSS = `
   #dcr-voice{margin:24px 0 8px;padding:16px;border-radius:12px;background:rgba(232,40,60,.06);border:1px solid rgba(232,40,60,.25);font-family:inherit}

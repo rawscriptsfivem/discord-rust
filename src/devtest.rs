@@ -27,11 +27,13 @@ pub fn run(cmd: &str) {
             for p in 0..3u8 {
                 let (l, r, d) = audio::fx_selftest(p);
                 println!(
-                    "  {:<8} left {l:.3}  right {r:.3}  L/R diff {d:.3}",
+                    "  {:<8} loudness L {l:.3}  R {r:.3}  L/R diff {d:.3}",
                     audio::profile_name(p)
                 );
             }
-            println!("  want: left == right (both ears full), studio diff > 0 (room echo)");
+            println!(
+                "  want: standard L/R diff 0, stereo + studio diff > 0 (wide), all levels high"
+            );
         }
         _ => {
             println!("dev cmds:");

@@ -18,7 +18,8 @@ Discord Rust wraps the official Discord web app in a native Rust window ([tao](h
 - **Lightweight** – a ~1.5 MB executable that uses the WebView2 runtime already shipped with Windows instead of bundling Chromium.
 - **System tray** – closing the window minimizes to the tray; left-click to restore, right-click for the menu.
 - **Global push-to-talk** – works while a game or any other app is focused. Supports any keyboard key, mouse 4/5 and middle click. Respects Discord's own mute.
-- **Rust voice engine** – your mic is captured with WASAPI and cleaned up before Discord gets it: RNNoise noise suppression, a noise gate, auto gain and push-to-talk applied right at the source. Can be turned off in the tray.
+- **Rust voice engine** – your mic is captured with WASAPI and cleaned up before Discord gets it: RNNoise noise suppression, a noise gate, auto gain and push-to-talk applied right at the source. Restarts itself if the device drops out. Can be turned off in the tray.
+- **Sound profiles** – right in Discord's *Voice & Video* settings, below *Input Profile*: **Standard** (mono), **Stereo** (your voice at full level in both ears, even with mics that only send on one channel) and **Studio** (stereo with a light room echo). Stereo and Studio negotiate a real stereo Opus stream with the call.
 - **Stream audio** – when you share your screen, system sound is captured with process loopback and sent along. Sound from Discord Rust itself is left out, so viewers don't hear the call twice.
 - **Account protection** – see [Security](#security) below.
 - **Native screen share** – screens and windows are captured in Rust (DXGI Desktop Duplication / Windows Graphics Capture) and streamed at a steady 30 or 60 FPS. Built-in source picker, no extra Windows dialog and no "sharing your screen" bar. For system audio, the picker offers the standard Windows dialog as a fallback.
@@ -28,6 +29,7 @@ Discord Rust wraps the official Discord web app in a native Rust window ([tao](h
 - **Unread indicator** – unread count in the tray tooltip and a taskbar flash on new messages.
 - **Single instance** – launching it again focuses the existing window.
 - **Separate profile** – login data lives in `%LOCALAPPDATA%\DiscordRust`, so it doesn't interfere with the official client.
+- **Vencord** – downloads and injects the official [Vencord](https://github.com/Vendicated/Vencord) web build into the Discord page (plugins, themes, settings). Toggle or update it from the tray menu; a restart is required after changes.
 
 ## Requirements
 
@@ -58,12 +60,14 @@ cargo build --release
 | Push-to-Talk (global) | Turns global push-to-talk on or off |
 | PTT key | Press any key or mouse button to set it (Esc cancels) |
 | Game detection & Rich Presence | Turns game detection and the RPC server bridge on or off |
+| Vencord | Enables or disables Vencord (restart required) |
+| Vencord aktualisieren | Re-downloads the latest Vencord web build (restart required) |
 | Reload | Reloads the Discord web app |
 | Quit | Exits the app |
 
 **Push-to-talk setup:** in Discord, go to *Settings → Voice & Video* and set the input mode to **Voice Activity**. Discord Rust mutes your microphone at the source until the PTT key is held, so lower the sensitivity there if the first word gets cut off.
 
-Settings are stored in `%LOCALAPPDATA%\DiscordRust\settings.txt`.
+Settings are stored in `%LOCALAPPDATA%\DiscordRust\settings.txt`. Vencord files live in `%LOCALAPPDATA%\DiscordRust\vencord\` (`browser.js` / `browser.css` from the official Vencord `devbuild` release).
 
 ## Security
 
@@ -92,6 +96,7 @@ Run these from a terminal to check single parts without starting the full app:
 | `--dev-sysaudio` | records system sound for 4s (without this app) and prints the level |
 | `--dev-screen` | captures the main screen for 3s and prints the FPS |
 | `--dev-rpc` | opens the Rich Presence pipe for 20s and prints what games send |
+| `--dev-voicefx` | runs a fake voice through standard / stereo / studio and prints left/right levels |
 
 ## Project structure
 
@@ -106,13 +111,15 @@ src/
   security.rs     webview lockdown, ipc origin check
   devtest.rs      the --dev-* commands
   share.rs        hides the "sharing your screen" bar
+  vencord.rs      downloads and injects the Vencord web build
 assets/
-  inject.js       PTT indicator, unread counter
-  voice.js        hands the native mic / system audio to discord as tracks
-  privacy.js      telemetry block, token paste guard
-  screenshare.js  source picker, turns captured frames into a video track
-  presence.js     bridge for game activity / Rich Presence
-  make-icon.ps1   generates app.ico / app.png
+  inject.js          PTT indicator, unread counter
+  voice.js           hands the native mic / system audio to discord as tracks
+  privacy.js         telemetry block, token paste guard
+  screenshare.js     source picker, turns captured frames into a video track
+  presence.js        bridge for game activity / Rich Presence
+  hide-no-access.js  hides ShowHiddenChannels "No Access" / "Kein Zugriff" placeholders
+  make-icon.ps1      generates app.ico / app.png
 app.rc            Windows resources (icon, version info)
 install.ps1       build + shortcuts
 ```
@@ -131,4 +138,4 @@ These features of the official desktop app depend on closed-source native module
 
 This is an unofficial third-party project. It is not affiliated with, endorsed by or associated with Discord Inc. "Discord" is a trademark of Discord Inc. No Discord source code or binaries are included; the app loads the public web client from `discord.com`.
 
-Game detection and Rich Presence interact with Discord's internal web client code. Client modifications are against Discord's Terms of Service. Use at your own risk; you can turn this feature off in the tray menu.
+Game detection, Rich Presence and Vencord interact with Discord's internal web client code. Client modifications are against Discord's Terms of Service. Use at your own risk; you can turn these features off in the tray menu. Vencord is © its authors and licensed under GPL-3.0; this app downloads their official web build at runtime.

@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -13,11 +13,34 @@ use wasapi::{
 pub const RATE: u32 = 48_000;
 pub const CHUNK: usize = 960;
 pub const SLOTS: usize = 32;
+const FRAME: usize = DenoiseState::FRAME_SIZE;
 
 static NS_ON: AtomicBool = AtomicBool::new(true);
+static PROFILE: AtomicU8 = AtomicU8::new(0);
 
 pub fn set_noise_suppression(on: bool) {
     NS_ON.store(on, Ordering::SeqCst);
+}
+
+// 0 standard, 1 stereo, 2 studio
+pub fn set_profile(p: u8) {
+    PROFILE.store(p.min(2), Ordering::SeqCst);
+}
+
+pub fn profile_name(p: u8) -> &'static str {
+    match p {
+        1 => "stereo",
+        2 => "studio",
+        _ => "standard",
+    }
+}
+
+pub fn profile_from(name: &str) -> u8 {
+    match name {
+        "stereo" => 1,
+        "studio" => 2,
+        _ => 0,
+    }
 }
 
 pub fn slot_bytes(channels: usize) -> usize {
@@ -38,10 +61,7 @@ impl Kind {
         }
     }
     pub fn channels(self) -> usize {
-        match self {
-            Kind::Mic => 1,
-            Kind::System => 2,
-        }
+        2
     }
 }
 
@@ -117,7 +137,7 @@ pub fn start(
     let s = stop.clone();
     let sink: Sink = Arc::new(sink);
     let handle = thread::spawn(move || {
-        let out = ChunkOut {
+        let mut out = ChunkOut {
             ptr,
             kind,
             generation,
@@ -125,12 +145,26 @@ pub fn start(
             samples: 0,
             sink: sink.clone(),
         };
-        let result = match kind {
-            Kind::Mic => mic_loop(out, &device, &s),
-            Kind::System => sys_loop(out, &s),
-        };
-        if result.is_err() || !s.load(Ordering::SeqCst) {
-            sink(AudioEvent::Ended { kind });
+        let mut fx = MicFx::new();
+        let mut fails = 0u32;
+        // keep it alive: device unplugged, default device switched, pc woke up etc
+        while !s.load(Ordering::SeqCst) {
+            let r = match kind {
+                Kind::Mic => mic_loop(&mut out, &mut fx, &device, &s),
+                Kind::System => sys_loop(&mut out, &s),
+            };
+            match r {
+                Ok(()) => break,
+                Err(e) => {
+                    fails += 1;
+                    crate::log_line(&format!("{} capture restart #{fails}: {e}", kind.name()));
+                    if fails > 30 {
+                        sink(AudioEvent::Ended { kind });
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(500 + 200 * fails.min(10) as u64));
+                }
+            }
         }
     });
     AudioSession {
@@ -174,38 +208,57 @@ fn find_mic(name: &str) -> Result<wasapi::Device, Box<dyn std::error::Error>> {
     Ok(en.get_default_device_for_role(Direction::Capture, Role::Communications)?)
 }
 
-fn mic_loop(mut out: ChunkOut, device: &str, stop: &AtomicBool) -> Res {
+fn pop_f32(raw: &mut VecDeque<u8>) -> f32 {
+    let b = [
+        raw.pop_front().unwrap_or(0),
+        raw.pop_front().unwrap_or(0),
+        raw.pop_front().unwrap_or(0),
+        raw.pop_front().unwrap_or(0),
+    ];
+    let v = f32::from_le_bytes(b);
+    if v.is_finite() {
+        v.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn mic_loop(out: &mut ChunkOut, fx: &mut MicFx, device: &str, stop: &AtomicBool) -> Res {
     let _ = initialize_mta();
     let dev = find_mic(device)?;
     let mut client = dev.get_iaudioclient()?;
-    init_client(&mut client, 1)?;
+    // grab both channels, some mics only put sound on the left one
+    init_client(&mut client, 2)?;
     let event = client.set_get_eventhandle()?;
     let capture = client.get_audiocaptureclient()?;
     client.start_stream()?;
 
     let mut raw: VecDeque<u8> = VecDeque::new();
-    let mut dsp = MicFx::new();
-    let mut frame_in = [0f32; DenoiseState::FRAME_SIZE];
-    let mut chunk: Vec<f32> = Vec::with_capacity(CHUNK);
+    let mut l = [0f32; FRAME];
+    let mut r = [0f32; FRAME];
+    let mut chunk: Vec<f32> = Vec::with_capacity(CHUNK * 2);
+    let mut last_data = Instant::now();
 
     while !stop.load(Ordering::SeqCst) {
         if event.wait_for_event(100).is_err() {
+            if last_data.elapsed() > Duration::from_secs(2) {
+                let _ = client.stop_stream();
+                return Err("mic sent nothing for 2s".into());
+            }
             continue;
         }
         capture.read_from_device_to_deque(&mut raw)?;
-        while raw.len() >= DenoiseState::FRAME_SIZE * 4 {
-            for s in frame_in.iter_mut() {
-                let b = [
-                    raw.pop_front().unwrap(),
-                    raw.pop_front().unwrap(),
-                    raw.pop_front().unwrap(),
-                    raw.pop_front().unwrap(),
-                ];
-                *s = f32::from_le_bytes(b);
+        if !raw.is_empty() {
+            last_data = Instant::now();
+        }
+        while raw.len() >= FRAME * 8 {
+            for i in 0..FRAME {
+                l[i] = pop_f32(&mut raw);
+                r[i] = pop_f32(&mut raw);
             }
-            for s in dsp.process(&frame_in) {
+            for s in fx.process(&l, &r) {
                 chunk.push(*s);
-                if chunk.len() == CHUNK {
+                if chunk.len() == CHUNK * 2 {
                     out.push(&chunk);
                     chunk.clear();
                 }
@@ -216,7 +269,7 @@ fn mic_loop(mut out: ChunkOut, device: &str, stop: &AtomicBool) -> Res {
     Ok(())
 }
 
-fn sys_loop(mut out: ChunkOut, stop: &AtomicBool) -> Res {
+fn sys_loop(out: &mut ChunkOut, stop: &AtomicBool) -> Res {
     let _ = initialize_mta();
     let mut client = AudioClient::new_application_loopback_client(std::process::id(), false)?;
     init_client(&mut client, 2)?;
@@ -229,6 +282,7 @@ fn sys_loop(mut out: ChunkOut, stop: &AtomicBool) -> Res {
     let mut chunk = vec![0f32; CHUNK * 2];
     let silence = vec![0f32; CHUNK * 2];
     let started = Instant::now();
+    let base = out.samples / CHUNK as u64;
     let chunk_dur = Duration::from_micros(CHUNK as u64 * 1_000_000 / RATE as u64);
 
     while !stop.load(Ordering::SeqCst) {
@@ -236,17 +290,11 @@ fn sys_loop(mut out: ChunkOut, stop: &AtomicBool) -> Res {
         capture.read_from_device_to_deque(&mut raw)?;
         while raw.len() >= bytes {
             for s in chunk.iter_mut() {
-                let b = [
-                    raw.pop_front().unwrap(),
-                    raw.pop_front().unwrap(),
-                    raw.pop_front().unwrap(),
-                    raw.pop_front().unwrap(),
-                ];
-                *s = f32::from_le_bytes(b);
+                *s = pop_f32(&mut raw);
             }
             out.push(&chunk);
         }
-        let expected = (started.elapsed().as_micros() / chunk_dur.as_micros()) as u64;
+        let expected = base + (started.elapsed().as_micros() / chunk_dur.as_micros()) as u64;
         let sent = out.samples / CHUNK as u64;
         // fix: loopback sends nothing when nothing plays, discord hates gaps so pad with silence
         if expected > sent + 3 {
@@ -257,50 +305,118 @@ fn sys_loop(mut out: ChunkOut, stop: &AtomicBool) -> Res {
     Ok(())
 }
 
+struct Room {
+    buf_l: Vec<f32>,
+    buf_r: Vec<f32>,
+    pos: usize,
+    lp_l: f32,
+    lp_r: f32,
+}
+
+impl Room {
+    const LEN: usize = 4096;
+
+    fn new() -> Self {
+        Self {
+            buf_l: vec![0.0; Self::LEN],
+            buf_r: vec![0.0; Self::LEN],
+            pos: 0,
+            lp_l: 0.0,
+            lp_r: 0.0,
+        }
+    }
+
+    fn tap(buf: &[f32], pos: usize, d: usize) -> f32 {
+        buf[(pos + Self::LEN - d) % Self::LEN]
+    }
+
+    // small room, different delays per ear so it sounds wide but not like a cave
+    fn run(&mut self, x: f32) -> (f32, f32) {
+        let tl = Self::tap(&self.buf_l, self.pos, 1100) * 0.6
+            + Self::tap(&self.buf_l, self.pos, 2900) * 0.4;
+        let tr = Self::tap(&self.buf_r, self.pos, 1500) * 0.6
+            + Self::tap(&self.buf_r, self.pos, 3800) * 0.4;
+        self.lp_l += (tl - self.lp_l) * 0.35;
+        self.lp_r += (tr - self.lp_r) * 0.35;
+        self.buf_l[self.pos] = x + self.lp_r * 0.28;
+        self.buf_r[self.pos] = x + self.lp_l * 0.28;
+        self.pos = (self.pos + 1) % Self::LEN;
+        (x + self.lp_l * 0.16, x + self.lp_r * 0.16)
+    }
+}
+
 struct MicFx {
     ns: Box<DenoiseState<'static>>,
-    scratch: [f32; DenoiseState::FRAME_SIZE],
-    out: [f32; DenoiseState::FRAME_SIZE],
+    scratch: [f32; FRAME],
+    mono: [f32; FRAME],
+    out: Vec<f32>,
     warm: bool,
     gate: f32,
     hold: u32,
     ptt: f32,
     agc: f32,
+    room: Room,
 }
 
 impl MicFx {
     fn new() -> Self {
         Self {
             ns: DenoiseState::new(),
-            scratch: [0.0; DenoiseState::FRAME_SIZE],
-            out: [0.0; DenoiseState::FRAME_SIZE],
+            scratch: [0.0; FRAME],
+            mono: [0.0; FRAME],
+            out: vec![0.0; FRAME * 2],
             warm: false,
             gate: 0.0,
             hold: 0,
             ptt: 1.0,
             agc: 1.0,
+            room: Room::new(),
         }
     }
 
-    fn process(&mut self, input: &[f32; DenoiseState::FRAME_SIZE]) -> &[f32] {
+    fn process(&mut self, l: &[f32; FRAME], r: &[f32; FRAME]) -> &[f32] {
+        let el: f32 = l.iter().map(|s| s * s).sum();
+        let er: f32 = r.iter().map(|s| s * s).sum();
+        // one dead channel? take the live one at full level instead of averaging it down
+        for i in 0..FRAME {
+            self.scratch[i] = if el > er * 8.0 {
+                l[i]
+            } else if er > el * 8.0 {
+                r[i]
+            } else {
+                (l[i] + r[i]) * 0.5
+            };
+        }
+
         let ns_on = NS_ON.load(Ordering::Relaxed);
-        let vad;
+        let mut vad;
         if ns_on {
-            for (d, s) in self.scratch.iter_mut().zip(input) {
-                *d = s * 32767.0;
+            for s in self.scratch.iter_mut() {
+                *s *= 32767.0;
             }
-            vad = self.ns.process_frame(&mut self.out, &self.scratch);
-            for s in self.out.iter_mut() {
+            vad = self.ns.process_frame(&mut self.mono, &self.scratch);
+            let mut bad = !vad.is_finite();
+            for s in self.mono.iter_mut() {
                 *s /= 32767.0;
+                if !s.is_finite() {
+                    bad = true;
+                }
             }
-            // first rnnoise frame is junk, just mute it
+            if bad {
+                // fix: rnnoise got nan once and stayed silent forever, just start fresh
+                self.ns = DenoiseState::new();
+                self.mono.fill(0.0);
+                self.warm = false;
+                vad = 0.0;
+                crate::log_line("rnnoise reset (nan)");
+            }
             if !self.warm {
                 self.warm = true;
-                self.out.fill(0.0);
+                self.mono.fill(0.0);
             }
         } else {
-            self.out.copy_from_slice(input);
-            let rms = (input.iter().map(|s| s * s).sum::<f32>() / input.len() as f32).sqrt();
+            self.mono.copy_from_slice(&self.scratch);
+            let rms = (self.mono.iter().map(|s| s * s).sum::<f32>() / FRAME as f32).sqrt();
             vad = if rms > 0.01 { 1.0 } else { 0.0 };
         }
 
@@ -312,13 +428,17 @@ impl MicFx {
         let gate_target = if !ns_on || self.hold > 0 { 1.0 } else { 0.0 };
         let ptt_target = if crate::ptt::mic_open() { 1.0 } else { 0.0 };
 
-        let rms = (self.out.iter().map(|s| s * s).sum::<f32>() / self.out.len() as f32).sqrt();
+        let rms = (self.mono.iter().map(|s| s * s).sum::<f32>() / FRAME as f32).sqrt();
         if vad > 0.6 && rms > 1e-4 {
             let desired = (0.1 / rms).clamp(0.5, 4.0);
             self.agc += (desired - self.agc) * 0.02;
         }
+        if !self.agc.is_finite() {
+            self.agc = 1.0;
+        }
 
-        for s in self.out.iter_mut() {
+        let studio = PROFILE.load(Ordering::Relaxed) == 2;
+        for i in 0..FRAME {
             self.gate += (gate_target - self.gate)
                 * if gate_target > self.gate {
                     0.02
@@ -326,13 +446,51 @@ impl MicFx {
                     0.0015
                 };
             self.ptt += (ptt_target - self.ptt) * 0.01;
-            let v = *s * self.agc * self.gate * self.ptt;
-            *s = if v.abs() > 0.9 {
-                v.signum() * (0.9 + (v.abs() - 0.9).tanh() * 0.1)
-            } else {
-                v
-            };
+            let v = soft_clip(self.mono[i] * self.agc * self.gate * self.ptt);
+            let (a, b) = if studio { self.room.run(v) } else { (v, v) };
+            self.out[i * 2] = soft_clip(a);
+            self.out[i * 2 + 1] = soft_clip(b);
         }
         &self.out
     }
+}
+
+fn soft_clip(v: f32) -> f32 {
+    if !v.is_finite() {
+        0.0
+    } else if v.abs() > 0.9 {
+        v.signum() * (0.9 + (v.abs() - 0.9).tanh() * 0.1)
+    } else {
+        v
+    }
+}
+
+// dev check: push a fake voice through the fx chain and see what comes out per profile
+pub fn fx_selftest(profile: u8) -> (f32, f32, f32) {
+    let old_p = PROFILE.load(Ordering::SeqCst);
+    let old_ns = NS_ON.load(Ordering::SeqCst);
+    PROFILE.store(profile, Ordering::SeqCst);
+    NS_ON.store(false, Ordering::SeqCst);
+    let mut fx = MicFx::new();
+    let (mut pl, mut pr, mut diff) = (0f32, 0f32, 0f32);
+    let mut l = [0f32; FRAME];
+    let r = [0f32; FRAME];
+    for f in 0..200 {
+        for (i, s) in l.iter_mut().enumerate() {
+            let t = (f * FRAME + i) as f32 / RATE as f32;
+            let burst = if (t * 4.0).fract() < 0.5 { 1.0 } else { 0.0 };
+            *s = (t * 220.0 * std::f32::consts::TAU).sin() * 0.3 * burst;
+        }
+        let out = fx.process(&l, &r);
+        if f > 20 {
+            for c in out.chunks_exact(2) {
+                pl = pl.max(c[0].abs());
+                pr = pr.max(c[1].abs());
+                diff = diff.max((c[0] - c[1]).abs());
+            }
+        }
+    }
+    PROFILE.store(old_p, Ordering::SeqCst);
+    NS_ON.store(old_ns, Ordering::SeqCst);
+    (pl, pr, diff)
 }

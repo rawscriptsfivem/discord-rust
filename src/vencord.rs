@@ -3,8 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const FILES: &[&str] = &["browser.js", "browser.css"];
-const DOWNLOAD_BASE: &str =
-    "https://github.com/Vendicated/Vencord/releases/download/devbuild";
+const DOWNLOAD_BASE: &str = "https://github.com/Vendicated/Vencord/releases/download/devbuild";
 const USER_AGENT: &str = "DiscordRust/0.1 (+https://github.com/Vendicated/Vencord)";
 /// Re-check for newer builds at most once per day.
 const MAX_AGE: Duration = Duration::from_secs(60 * 60 * 24);

@@ -22,6 +22,17 @@ pub fn run(cmd: &str) {
         "--dev-sysaudio" => audio_test(audio::Kind::System, 4),
         "--dev-screen" => screen_test(3),
         "--dev-rpc" => rpc_test(20),
+        "--dev-voicefx" => {
+            println!("[voicefx] fake voice, only on the LEFT mic channel (like a cheap usb mic)");
+            for p in 0..3u8 {
+                let (l, r, d) = audio::fx_selftest(p);
+                println!(
+                    "  {:<8} left {l:.3}  right {r:.3}  L/R diff {d:.3}",
+                    audio::profile_name(p)
+                );
+            }
+            println!("  want: left == right (both ears full), studio diff > 0 (room echo)");
+        }
         _ => {
             println!("dev cmds:");
             println!("  --dev-sources   list screens + windows the picker would show");
@@ -29,6 +40,7 @@ pub fn run(cmd: &str) {
             println!("  --dev-sysaudio  record system sound 4s (without this app), print level");
             println!("  --dev-screen    capture main screen 3s, print fps");
             println!("  --dev-rpc       open the rpc pipe 20s and print what games send");
+            println!("  --dev-voicefx   run a fake voice through standard/stereo/studio");
         }
     }
 }

@@ -93,6 +93,8 @@ enum UserEvent {
     AudioStart(audio::Kind, String),
     AudioStop(audio::Kind),
     Audio(audio::AudioEvent),
+    VoiceProfile(u8),
+    VoiceNs(bool),
 }
 
 struct AudioRunning {
@@ -142,6 +144,7 @@ fn main() {
     ptt::set_key(settings.ptt_key);
     ptt::set_enabled(settings.ptt_enabled);
     audio::set_noise_suppression(settings.noise_suppression);
+    audio::set_profile(settings.voice_profile);
 
     let proxy = event_loop.create_proxy();
     rpc::start(move |e| {
@@ -180,7 +183,11 @@ fn main() {
                 return;
             }
             let body = req.body();
-            if let Some(rest) = body.strip_prefix("audio:start:") {
+            if let Some(p) = body.strip_prefix("voice:profile:") {
+                let _ = proxy.send_event(UserEvent::VoiceProfile(audio::profile_from(p)));
+            } else if let Some(v) = body.strip_prefix("voice:ns:") {
+                let _ = proxy.send_event(UserEvent::VoiceNs(v == "1"));
+            } else if let Some(rest) = body.strip_prefix("audio:start:") {
                 let (kind, device) = rest.split_once(':').unwrap_or((rest, ""));
                 let kind = if kind == "sys" {
                     audio::Kind::System
@@ -221,8 +228,7 @@ fn main() {
         })
         .with_new_window_req_handler(|url, _features| {
             // OAuth + Vencord QuickCSS (about:blank Monaco popup)
-            if url.starts_with("about:blank")
-                || (is_discord_url(&url) && url.contains("/oauth2/"))
+            if url.starts_with("about:blank") || (is_discord_url(&url) && url.contains("/oauth2/"))
             {
                 return wry::NewWindowResponse::Allow;
             }
@@ -254,13 +260,9 @@ fn main() {
         settings.noise_suppression,
         None,
     );
-    let item_vencord = CheckMenuItem::new(
-        "Vencord",
-        true,
-        settings.vencord_enabled,
-        None,
-    );
-    let item_vencord_update = MenuItem::new("Vencord aktualisieren", settings.vencord_enabled, None);
+    let item_vencord = CheckMenuItem::new("Vencord", true, settings.vencord_enabled, None);
+    let item_vencord_update =
+        MenuItem::new("Vencord aktualisieren", settings.vencord_enabled, None);
     let item_reload = MenuItem::new("Neu laden", true, None);
     let item_quit = MenuItem::new("Beenden", true, None);
     let menu = Menu::new();
@@ -357,6 +359,7 @@ fn main() {
                     settings.noise_suppression = item_ns.is_checked();
                     settings.save();
                     audio::set_noise_suppression(settings.noise_suppression);
+                    send_voice_profile(&webview, &settings);
                 } else if e.id == *item_vencord.id() {
                     settings.vencord_enabled = item_vencord.is_checked();
                     settings.save();
@@ -562,9 +565,24 @@ fn main() {
                     "window.__dcr&&window.__dcr.setVoiceNative&&window.__dcr.setVoiceNative({})",
                     settings.voice_native
                 ));
+                send_voice_profile(&webview, &settings);
                 if settings.rpc_enabled {
                     resend_rpc_stuff(&webview, &rpc_acts, &procs_json);
                 }
+            }
+
+            Event::UserEvent(UserEvent::VoiceProfile(p)) => {
+                settings.voice_profile = p;
+                settings.save();
+                audio::set_profile(p);
+                log_line(&format!("voice profile -> {}", audio::profile_name(p)));
+            }
+
+            Event::UserEvent(UserEvent::VoiceNs(on)) => {
+                settings.noise_suppression = on;
+                settings.save();
+                audio::set_noise_suppression(on);
+                item_ns.set_checked(on);
             }
 
             Event::UserEvent(UserEvent::Unread(n)) => {
@@ -626,6 +644,14 @@ fn send_buf_to_page(
             .ok()?;
         Some((buf, ptr as usize))
     }
+}
+
+fn send_voice_profile(webview: &WebView, s: &Settings) {
+    let _ = webview.evaluate_script(&format!(
+        "window.__dcr&&window.__dcr.setVoiceProfile&&window.__dcr.setVoiceProfile('{}',{})",
+        audio::profile_name(s.voice_profile),
+        s.noise_suppression
+    ));
 }
 
 fn kill_audio(slots: &mut HashMap<&'static str, AudioRunning>, kind: audio::Kind) {
